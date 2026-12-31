@@ -1,0 +1,4 @@
+tests/code.bin 0 0 0 tests/code.out
+tests/zh.bin 0 0 0 tests/zh.out
+tests/reason.bin 0 0 0 tests/reason.out
+tests/short.bin 80 2 0 -
