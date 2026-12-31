@@ -7,7 +7,13 @@ FA_INCLUDES := -I$(FA_DIR)/csrc/cutlass/include -I$(FA_SRC) -Ibuild
 
 .DELETE_ON_ERROR:
 .PHONY: all
-all: build/attention_test
+all: build/kotowari
+
+build/kotowari: build/engine.o build/attention.o build/decode.o
+	$(NVCC) $(NVFLAGS) $^ -lcublas -o $@
+
+build/engine.o: cuda/engine.cu $(wildcard cuda/*.cuh) | build
+	$(NVCC) $(NVFLAGS) -c $< -o $@
 
 build:
 	mkdir -p $@
