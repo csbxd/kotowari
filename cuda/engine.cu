@@ -548,6 +548,7 @@ void transfer_window(vector<unsigned char> &state, bool save) {
 
     REQ(off == state.size());
 }
+#include "worker.cuh"
 void job(string path, int count, int spec, int stop, string dump) {
     ifstream f(path, ios::binary | ios::ate);
     REQ(f.good());
@@ -684,6 +685,10 @@ int main(int argc, char **argv) {
     g[0].init(0);
     other.join();
     fprintf(stderr, "ready seconds=%.4f raw=%d cap=%d chunk=%d p2p=1\n", now() - t, raw, cap, chunk);
+    if (argc > 6 && string(argv[6]) == "rpc") {
+        REQ(draft_enabled && chunk >= 4096);
+        return worker();
+    }
     cout << "ready" << endl;
     string path, dump;
     int count, spec, stop;
