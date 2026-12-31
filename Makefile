@@ -1,6 +1,7 @@
 NVCC ?= nvcc
 NVFLAGS := -O3 -std=c++17 -arch=sm_89 -allow-unsupported-compiler \
            -Xcompiler=-pthread --expt-relaxed-constexpr
+BLAS_LIBS := -lcublas -lcublasLt -Xlinker=-rpath -Xlinker='$$ORIGIN/blas'
 FA_DIR ?= fa
 FA_SRC := $(FA_DIR)/csrc/flash_attn/src
 FA_INCLUDES := -I$(FA_DIR)/csrc/cutlass/include -I$(FA_SRC) -Ibuild
@@ -10,7 +11,10 @@ FA_INCLUDES := -I$(FA_DIR)/csrc/cutlass/include -I$(FA_SRC) -Ibuild
 all: build/kotowari
 
 build/kotowari: build/engine.o build/attention.o build/decode.o
-	$(NVCC) $(NVFLAGS) $^ -lcublas -o $@
+	$(NVCC) $(NVFLAGS) $^ $(BLAS_LIBS) -o $@
+
+build/native_attention_test: checks/native_attention_test.cu cuda/native_attention.cuh cuda/native_long.cuh cuda/native_prefill.cuh | build
+	$(NVCC) $(NVFLAGS) -Icuda $< $(BLAS_LIBS) -o $@
 
 build/engine.o: cuda/engine.cu $(wildcard cuda/*.cuh) | build
 	$(NVCC) $(NVFLAGS) -c $< -o $@
