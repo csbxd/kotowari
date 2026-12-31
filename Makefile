@@ -1,0 +1,35 @@
+NVCC ?= nvcc
+NVFLAGS := -O3 -std=c++17 -arch=sm_89 -allow-unsupported-compiler \
+           -Xcompiler=-pthread --expt-relaxed-constexpr
+FA_DIR ?= fa
+FA_SRC := $(FA_DIR)/csrc/flash_attn/src
+FA_INCLUDES := -I$(FA_DIR)/csrc/cutlass/include -I$(FA_SRC) -Ibuild
+
+.DELETE_ON_ERROR:
+.PHONY: all
+all: build/attention_test
+
+build:
+	mkdir -p $@
+
+# A decode row packs 16 query heads. Adapt only the generated mask and
+# include it from a private kernel header, leaving the pinned checkout clean.
+build/packed_mask.h: $(FA_SRC)/mask.h | build
+	test "$$(grep -Fc 'row_idx + 1 + max_seqlen_k - max_seqlen_q' $<)" -eq 2
+	sed 's@row_idx + 1 + max_seqlen_k - max_seqlen_q@row_idx / 16 + 1 + max_seqlen_k - max_seqlen_q / 16@g' $< > $@
+
+build/packed_kernel.h: $(FA_SRC)/flash_fwd_kernel.h build/packed_mask.h
+	grep -Fq '"mask.h"' $<
+	sed 's/"mask.h"/"packed_mask.h"/' $< > $@
+
+build/attention.o: cuda/attention.cu $(FA_SRC)/flash_fwd_kernel.h | build
+	$(NVCC) $(NVFLAGS) $(FA_INCLUDES) -c $< -o $@
+
+build/decode.o: cuda/decode.cu build/packed_kernel.h
+	$(NVCC) $(NVFLAGS) $(FA_INCLUDES) -c $< -o $@
+
+build/attention_test: checks/attention_test.cu build/decode.o
+	$(NVCC) $(NVFLAGS) $^ -o $@
+
+build/benchfa: checks/benchfa.cu build/attention.o
+	$(NVCC) $(NVFLAGS) $^ -o $@
