@@ -124,6 +124,7 @@ struct Checkpoint {
     }
 };
 int worker() {
+    vision::load();
     unordered_map<int, Checkpoint> cache;
     Sampler sampler;
     int variant = 0;
@@ -132,8 +133,13 @@ int worker() {
     while (cin >> cmd) {
         ostringstream reply;
         if (cmd == "begin") {
+            media.clear();
             REQ(cin >> variant >> control);
             sampler.begin();
+        } else if (cmd == "vision") {
+            int offset, h, w;
+            REQ(cin >> offset >> h >> w && cin.get() == '\n');
+            media.push_back({offset, vision::encode(h, w)});
         } else if (cmd == "forward") {
             int pos, t, out;
             REQ(cin >> pos >> t >> out && cin.get() == '\n' && t > 0 && t <= chunk);
@@ -173,6 +179,9 @@ int worker() {
         } else if (cmd == "scores") {
             for (auto &r : g)
                 cout.write((char *)r.cpu, V * 4);
+        } else if (cmd == "features") {
+            auto &x = media.back().rows;
+            cout.write((char *)x.data(), x.size() * 4);
         } else if (cmd == "memory") {
             for (auto &r : g) {
                 size_t fr, total;

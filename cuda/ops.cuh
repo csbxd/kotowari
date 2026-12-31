@@ -119,3 +119,9 @@ __global__ void project(float *x, const float *v, float scale, const B *pre, B *
         for (int j = i; j < H; j += 512)
             out[r + j] = B(x[r + j] * inv * (1.f + float(pre[j])));
 }
+
+__global__ void vision_input(float *x, B *out, const B *gain) {
+    int r = blockIdx.x * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x)
+        out[r + i] = B(x[r + i] * (1 + float(gain[i])));
+}

@@ -68,6 +68,11 @@ int chunk = 8192, cap = 1048576, mode = 1;
 bool raw = false;
 int tile = 1024;
 float control = 0;
+struct Media {
+    int start;
+    vector<float> rows;
+};
+vector<Media> media;
 struct Layer {
     B *norm[4], *k, *v;
     Matrix qg, o, up, down;
@@ -396,6 +401,14 @@ vector<int> step(const int *ids, int pos, int t, int out, FILE *dump = nullptr) 
     for (auto &r : g) {
         r.use();
         r.start(t);
+        for (auto &m : media) {
+            int first = max(m.start, pos), n = min(m.start + int(m.rows.size() / H), pos + t) - first;
+            if (n <= 0)
+                continue;
+            int at = (first - pos) * H;
+            r.h2d(r.x + at, m.rows.data() + (first - m.start) * H, size_t(n) * H * 4);
+            vision_input<<<n, 512, 0, r.s>>>(r.x + at, r.hidden + at, r.L[0].norm[0]);
+        }
     }
     for (int i = 0; i < 52; i++)
         for (int ff = 0; ff < 2; ff++) {
@@ -548,6 +561,7 @@ void transfer_window(vector<unsigned char> &state, bool save) {
 
     REQ(off == state.size());
 }
+#include "vision.cuh"
 #include "worker.cuh"
 void job(string path, int count, int spec, int stop, string dump) {
     ifstream f(path, ios::binary | ios::ate);
