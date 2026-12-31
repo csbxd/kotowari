@@ -14,7 +14,7 @@
 #include <unistd.h>
 #include "codec.cuh"
 #include "ops.cuh"
-constexpr int DW = 16;
+#include "draft_ops.cuh"
 using namespace std;
 #define CHECK(x)                                                                                             \
     do {                                                                                                     \
@@ -163,6 +163,7 @@ struct Rank {
         }
         return m;
     }
+#include "draft_rank.cuh"
     void init(int rank) {
         id = rank;
         use();
@@ -199,6 +200,8 @@ struct Rank {
             head[j] = load(1, false, j);
         REQ(cur == 626);
         weights = bytes - start;
+        if (draft_enabled)
+            init_draft();
         CHECK(cudaFreeHost(staging));
         for (int i = 0; i < 52; i++) {
             int n = i % 4 == 3 ? cap : RING;
@@ -228,7 +231,7 @@ struct Rank {
         fprintf(stderr,
                 "%s rank=%d weights=%zu kv=%zu work=%zu allocated=%zu free=%zu device_total=%zu coded=%d "
                 "fallback=%d verified_bytes=%zu plain=%zu mismatch=0\n",
-                what, id, weights, kvbytes, bytes - weights - kvbytes, bytes, fr, total, coded,
+                what, id, weights, kvbytes, bytes - weights - kvbytes - draftbytes, bytes, fr, total, coded,
                 fallback, verified, plain);
     }
     template <int T> void narrow(Matrix w, B *in, float *out) {
@@ -372,6 +375,7 @@ struct Rank {
         CHECK(cudaMemcpyAsync(cpu, scores, n * V * 4, cudaMemcpyDeviceToHost, s));
     }
 } g[2];
+#include "draft.cuh"
 vector<int> step(const int *ids, int pos, int t, int out, FILE *dump = nullptr) {
     REQ(pos >= 0 && t <= chunk && pos + t <= cap && t > 0 && out <= 128 && out <= t);
     for (int i = 0; i < t; i++) {
@@ -402,6 +406,10 @@ vector<int> step(const int *ids, int pos, int t, int out, FILE *dump = nullptr) 
                 r.use();
                 CHECK(cudaStreamWaitEvent(r.s, g[1 - r.id].done, 0));
                 r.finish(i, ff, t);
+                if (ff && record_features && i % 12 == 1) {
+                    int off = max(0, t - 2048);
+                    tap_feature<<<t - off, 256, 0, r.s>>>(r.x + off * H, r.d.feature, r.id, i / 12);
+                }
                 if (getenv("TRACE")) {
                     int e = r.errors();
                     if (e) {
@@ -447,7 +455,8 @@ vector<int> generate(vector<int> ids, int next, int count, bool spec, bool stop,
     double start = now();
     unordered_map<uint64_t, int> seen;
     auto key = [&](int e) { return ((uint64_t(ids[e - 3]) << 18) + ids[e - 2]) * 262144 + ids[e - 1]; };
-    if (spec)
+    record_features = spec && draft_enabled;
+    if (spec && !draft_enabled)
         for (int j = 3; j < n; j++)
             seen[key(j)] = j;
     while (int(output.size()) < count) {
@@ -457,9 +466,11 @@ vector<int> generate(vector<int> ids, int next, int count, bool spec, bool stop,
         if ((stop && (next == 200001 || next == 200008)) || output.size() == count)
             break;
         int pos = ids.size() - 1;
-        int limit = min({4, 64 - pos % 64, count - int(output.size()), cap - pos});
+        int limit = min({draft_enabled ? width : 4, 64 - pos % 64, count - int(output.size()), cap - pos});
         vector<int> block{next};
-        if (spec && ids.size() >= 3) {
+        if (record_features)
+            block = propose(next, pos, limit);
+        else if (spec && ids.size() >= 3) {
             auto it = seen.find(key(ids.size()));
             if (it != seen.end()) {
                 for (int j = it->second; j <= pos && block.size() < limit; j++)
@@ -478,16 +489,19 @@ vector<int> generate(vector<int> ids, int next, int count, bool spec, bool stop,
             ids.push_back(next);
             output.push_back(next);
             cout << "id " << next << endl;
-            if (ids.size() >= 3)
+            if (!draft_enabled && ids.size() >= 3)
                 seen[key(ids.size())] = ids.size();
             next = pred[j];
         }
+        if (record_features)
+            commit_taps(pos, ids.size() - pos);
     }
+    record_features = false;
     double elapsed = now() - start;
     fprintf(stderr,
             "decode pos=%d spec=%d width=%d tokens=%zu after_first=%zu calls=%d proposed=%d accepted=%d "
             "time=%.6f tps=%.4f\n",
-            n, spec, spec ? 4 : 1, output.size(), output.size() - 1, calls,
+            n, spec, spec ? (draft_enabled ? width : 4) : 1, output.size(), output.size() - 1, calls,
             proposed, accepted, elapsed, (output.size() - 1) / elapsed);
     if (seal) {
         auto z = step(&ids.back(), ids.size() - 1, 1, 1);
@@ -498,7 +512,7 @@ vector<int> generate(vector<int> ids, int next, int count, bool spec, bool stop,
 void transfer_window(vector<unsigned char> &state, bool save) {
     size_t off = 0;
     if (save)
-        state.resize(size_t(RING) * 256 * 39 * 4);
+        state.resize(size_t(RING) * 256 * 39 * 4 + (draft_enabled ? size_t(2048) * DK * 2 * 5 * 4 : 0));
     auto transfer = [&](B *b, size_t bytes) {
         REQ(off + bytes <= state.size());
         if (save)
@@ -514,6 +528,11 @@ void transfer_window(vector<unsigned char> &state, bool save) {
                 for (auto b : {r.L[i].k, r.L[i].v}) {
                     transfer(b, RING * 256);
                 }
+        if (draft_enabled)
+            for (auto &l : r.d.layer) {
+                transfer(l.k, 2048 * DK * 2);
+                transfer(l.v, 2048 * DK * 2);
+            }
     }
 
     REQ(off == state.size());
@@ -554,7 +573,11 @@ void job(string path, int count, int spec, int stop, string dump) {
             t -= count;
             ids.resize(n);
         }
+        record_features = draft_enabled && spec && count > 1 && pos + t > n - 2048;
         auto top = step(ids.data() + pos, pos, t, out ? t : (pos + t == n), out);
+        if (record_features)
+            commit_taps(pos, t);
+        record_features = false;
         if (top.size())
             next = top.back();
         pos += t;
@@ -581,6 +604,20 @@ void job(string path, int count, int spec, int stop, string dump) {
             auto b = generate(ids, next, count, true, stop, n + count == cap);
             fprintf(stderr, "greedy_equal=%d length=%zu\n", a == b, a.size());
             REQ(a == b);
+            if (branch && draft_enabled && getenv("SWEEP_LONG")) {
+                int keep = width;
+                for (int candidate : {4, 8, 10, 12, 14, 16}) {
+                    if (candidate == keep)
+                        continue;
+                    width = candidate;
+                    snapshot(false);
+                    cout << "variant " << width << endl;
+                    auto other = generate(ids, next, count, true, stop, true);
+                    fprintf(stderr, "greedy_equal=%d length=%zu width=%d\n", a == other, a.size(), width);
+                    REQ(a == other);
+                }
+                width = keep;
+            }
         }
     }
     for (auto &r : g) {
@@ -598,6 +635,9 @@ int main(int argc, char **argv) {
         raw = atoi(argv[3]);
     if (argc > 4)
         mode = atoi(argv[4]);
+    if (auto value = getenv("DRAFT_WIDTH"))
+        width = atoi(value);
+    REQ(width >= 2 && width <= DW);
     if (auto value = getenv("LINK_TILE"))
         tile = atoi(value);
     REQ(tile == 0 || tile == 1024 || tile == 2048 || tile == 4096);
@@ -607,7 +647,16 @@ int main(int argc, char **argv) {
     while (idx >> f.path >> f.offset >> f.n >> f.k)
         files.push_back(f);
     REQ(files.size() == 627);
+    draft_enabled = argc > 5 && atoi(argv[5]);
+    if (draft_enabled) {
+        ifstream d("draft.idx");
+        while (d >> f.path >> f.offset >> f.n >> f.k)
+            files.push_back(f);
+        REQ(files.size() == 708);
+    }
     fprintf(stderr, "communication tile=%d\n", tile);
+    fprintf(stderr, "draft width=%d\n", width);
+    fprintf(stderr, "proposal=%s\n", draft_enabled ? "DFlash2-BF16" : "prompt-lookup");
     CHECK(cudaSetDevice(0));
     CHECK(cudaFree(nullptr));
     CHECK(cudaSetDevice(1));
@@ -628,6 +677,12 @@ int main(int argc, char **argv) {
     string path, dump;
     int count, spec, stop;
     while (cin >> path >> count >> spec >> stop >> dump) {
+        if (path == "WIDTH") {
+            REQ(count >= 2 && count <= DW);
+            width = count;
+            fprintf(stderr, "draft width=%d\n", width);
+            continue;
+        }
         if (path == "TUNE") {
             REQ(count == 0 || count == 1024 || count == 2048 || count == 4096);
             tile = count;
