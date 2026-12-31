@@ -67,6 +67,7 @@ vector<Source> files;
 int chunk = 8192, cap = 1048576, mode = 1;
 bool raw = false;
 int tile = 1024;
+float control = 0;
 struct Layer {
     B *norm[4], *k, *v;
     Matrix qg, o, up, down;
@@ -82,6 +83,7 @@ struct Rank {
     float *x, *partial, *peer[2], *p, *lse, *scores, *cpu;
     B *wbuf, *a, *q, *hidden, *sk, *sv, *finalw;
     int *bad;
+    float *directions;
     unsigned short *staging;
     Layer L[52];
     Matrix head[4];
@@ -182,6 +184,11 @@ struct Rank {
         CHECK(cudaMemsetAsync(bad, 0, 4, s));
         wbuf = alloc<B>(size_t(V / 4) * H);
         CHECK(cudaHostAlloc(&staging, size_t(5 * H) * H * 2, cudaHostAllocPortable));
+        directions = alloc<float>(51 * H);
+        vector<float> vec(51 * H);
+        REQ(ifstream("direction.bin", ios::binary).read((char *)vec.data(), vec.size() * 4));
+        h2d(directions, vec.data(), vec.size() * 4);
+        sync();
         size_t start = bytes;
         finalw = gain();
         for (int i = 0; i < 52; i++) {
@@ -359,7 +366,11 @@ struct Rank {
     void finish(int i, bool ff, int t) {
         auto &z = L[i];
         auto pre = ff ? (i < 51 ? L[i + 1].norm[0] : nullptr) : z.norm[2];
-        residual<<<t, 512, 0, s>>>(x, partial, peer[ff], z.norm[ff ? 3 : 1], pre, hidden, bad);
+        bool apply = ff && i > 0 && control != 0;
+        residual<<<t, 512, 0, s>>>(x, partial, peer[ff], z.norm[ff ? 3 : 1], apply ? nullptr : pre, hidden,
+                                   bad);
+        if (apply)
+            project<<<t, 512, 0, s>>>(x, directions + (i - 1) * H, control, pre, hidden, bad);
     }
     void last(int t, int n) {
         norm<false><<<n, 512, 0, s>>>(x + (t - n) * H, hidden, nullptr, finalw, bad);
@@ -687,6 +698,10 @@ int main(int argc, char **argv) {
             REQ(count == 0 || count == 1024 || count == 2048 || count == 4096);
             tile = count;
             fprintf(stderr, "communication tile=%d\n", tile);
+            continue;
+        }
+        if (path == "SP") {
+            control = count;
             continue;
         }
         job(path, count, spec, stop, dump);

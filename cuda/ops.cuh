@@ -99,3 +99,23 @@ __global__ void logits(float *out, int n, int *bad) {
         out[i] = 20.f * tanhf(0.19611613513818404f * u / 20.f);
     }
 }
+
+// Project the FP32 post-FFN stream before both the DFlash tap and the next pre-norm.
+__global__ void project(float *x, const float *v, float scale, const B *pre, B *out, int *bad) {
+    int r = blockIdx.x * H, i = threadIdx.x;
+    float dot = 0;
+    for (int j = i; j < H; j += 512)
+        dot += x[r + j] * v[j];
+    float alpha = bsum(dot) * scale, sum = 0;
+    for (int j = i; j < H; j += 512) {
+        float z = x[r + j] - alpha * v[j];
+        x[r + j] = z;
+        sum += z * z;
+    }
+    float inv = rsqrtf(bsum(sum) / H + 1e-5f);
+    if (!i && !(inv > 0))
+        atomicAdd(bad, 1);
+    if (pre)
+        for (int j = i; j < H; j += 512)
+            out[r + j] = B(x[r + j] * inv * (1.f + float(pre[j])));
+}
