@@ -1,0 +1,14 @@
+# 仅用于离线验证。生产路径使用 Rust 主机和 CUDA 工作进程。
+-r requirements.txt
+numpy==2.6.0
+jinja2==3.1.6
+tokenizers==0.23.3
+torchvision==0.29.2
+
+# PyPI transformers-5.19.0-py3-none-any.whl SHA-256
+# afcd2dd5f603ed28c1e1fcb00a338ccbb4ef5f878ed289635df8b58187afb518
+# transformers/models/muse_glimmer/modeling_muse_glimmer.py SHA-256
+# 2dd688c837bb0ec1f2dd968edaf440953d15b3121e58b1b097c6d78bbdc65399
+# transformers/models/muse_glimmer/image_processing_muse_glimmer.py SHA-256
+# 827b93a32e8a4b3c80c35395cc261f798a3af3b17665116b0b30d40906a960a9
+transformers==5.19.0
