@@ -1,0 +1,20 @@
+[Unit]
+Description=kotowari · Muse Glimmer BF16 OpenAI API
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=%h/src/kotowari
+EnvironmentFile=-%h/.config/kotowari/server.env
+ExecStartPre=/usr/bin/env scripts/prepare_model.sh
+ExecStart=/usr/bin/env .venv/bin/python -u -m kotowari.server
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
