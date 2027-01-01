@@ -567,6 +567,30 @@ fn prepare(
     Ok((prepared, reply))
 }
 
+// Let fast decode errors use HTTP 400. A long prefill needs an open SSE
+// connection for keepalives. Timeout only a borrow of the future: dropping
+// the future itself while a worker RPC is in flight would desynchronize it.
+async fn open_during_prefill<T>(
+    prefill: impl Future<Output = Result<T>>,
+    grace: Duration,
+    open: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    let mut work = std::pin::pin!(prefill);
+    match time::timeout(grace, work.as_mut()).await {
+        Ok(result) => {
+            let timing = result?;
+            open()?;
+            Ok(timing)
+        }
+        Err(_) => {
+            let started = open();
+            let result = work.await;
+            started?;
+            result
+        }
+    }
+}
+
 async fn infer(
     slot: &mut Slot,
     tok: &Tokenizer,
@@ -593,23 +617,30 @@ async fn infer(
     let mut channels = Channels::new(tok, reply.chat, schemas, stops);
     channels.set_parallel(!reply.legacy_function && body["parallel_tool_calls"] != false);
     let stream = body["stream"] == true;
-    // Decode errors must remain HTTP 400. Text-only streams can send keepalives
-    // during a long prefill as soon as validation succeeds.
-    let delay = stream && !prompt.images.is_empty();
-    if stream && !delay {
-        out.stream();
-    }
-    if !delay {
-        reply.start(out)?;
-    }
     let start = Instant::now();
-    let timing = slot
-        .prefill(prompt, &body, &|| out.closed() || *shutdown.borrow())
-        .await?;
-    if delay {
-        out.stream();
+    let timing = if stream && !prompt.images.is_empty() {
+        // The ready callback and cancellation probe share this response
+        // across the transition from HTTP to SSE. Never lock across await.
+        let channel = std::sync::Mutex::new(&mut *out);
+        let cancelled = || channel.lock().unwrap().closed() || *shutdown.borrow();
+        open_during_prefill(
+            slot.prefill(prompt, &body, &cancelled),
+            Duration::from_secs(5),
+            || {
+                let mut sender = channel.lock().unwrap();
+                sender.stream();
+                reply.start(&sender)
+            },
+        )
+        .await?
+    } else {
+        if stream {
+            out.stream();
+        }
         reply.start(out)?;
-    }
+        slot.prefill(prompt, &body, &|| out.closed() || *shutdown.borrow())
+            .await?
+    };
 
     let mut first = None;
     let mut count: usize = 0;

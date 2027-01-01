@@ -30,6 +30,45 @@ async fn get(api: &Arc<Api>, path: &str, auth: &[&str]) -> Result<(StatusCode, V
 }
 
 #[tokio::test]
+async fn media_stream_preserves_http_errors_and_in_flight_rpcs() -> Result<()> {
+    let fast = open_during_prefill(
+        async { Err::<(), _>(ImageDecodeError.into()) },
+        Duration::from_secs(5),
+        || panic!("an invalid image must not open the stream"),
+    )
+    .await;
+    assert!(fast.unwrap_err().is::<ImageDecodeError>());
+    for disconnected in [false, true] {
+        let (start, ready) = oneshot::channel();
+        let mut drained = false;
+        let result = time::timeout(
+            Duration::from_secs(2),
+            open_during_prefill(
+                async {
+                    ready.await?;
+                    drained = true;
+                    Ok(42)
+                },
+                Duration::ZERO,
+                || {
+                    start.send(()).expect("prefill future dropped early");
+                    ensure!(!disconnected, "closed stream");
+                    Ok(())
+                },
+            ),
+        )
+        .await?;
+        assert!(drained);
+        if disconnected {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result?, 42);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn metadata_auth_and_readiness() -> Result<()> {
     let (auth, api, _jobs) = fixture();
     assert_eq!(get(&api, "/health", &[]).await?.1, json!({"status":"ok"}));

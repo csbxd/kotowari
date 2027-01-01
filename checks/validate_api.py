@@ -54,6 +54,8 @@ def memory():
 
 
 def test():
+    if not __debug__:
+        raise RuntimeError("Run the HTTP verifier without Python -O")
     call = client()
 
     def api(url, params=None, authorized=True):
@@ -121,6 +123,26 @@ def test():
     mem = memory()
     assert len(mem) == 2 and mem[0][0] == mem[1][0]
     assert refs[BASE] != refs[SP]
+    # n_probs preserves the legacy per-token objects. Standard text
+    # completions use parallel arrays. Compare an entirely visible code
+    # continuation, since the legacy format also reports special tokens.
+    for model in ids:
+        params = dict(
+            model=model,
+            prompt="def binary_search(arr, target):\n",
+            seed=393,
+            temperature=0,
+            max_tokens=8,
+            cache_prompt=False,
+        )
+        old = api(raw, dict(params, n_probs=5))["choices"][0]
+        new = api(raw, dict(params, logprobs=5))["choices"][0]
+        legacy = old["logprobs"]["content"]
+        standard = new["logprobs"]
+        assert len(legacy) == 8 and [x["token"] for x in legacy] == standard["tokens"]
+        assert old["text"] == new["text"] and old["finish_reason"] == new["finish_reason"]
+        assert [x["logprob"] for x in legacy] == standard["token_logprobs"]
+        record("probability_formats", model=model, positions=len(legacy), same=True)
     for name, hit in [
         (BASE, False),
         (BASE, True),
@@ -133,9 +155,7 @@ def test():
         fingerprint, t = sample(name)
         assert fingerprint == refs[name or BASE] and (t["cache_n"] > 0) == hit
         assert memory() == mem
-        record(
-            "alias", name=name, logprob=fingerprint[0], cached=t["cache_n"], cold_match=True, memory=mem
-        )
+        record("alias", name=name, logprob=fingerprint[0], cached=t["cache_n"], cold_match=True, memory=mem)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         jobs = [(m, pool.submit(sample, m, False)) for m in ids * 2]
         for m, future in jobs:
@@ -190,8 +210,7 @@ def test():
         c = r["choices"][0]
         chunks = api(chat, dict(args, stream=True, stream_options={"include_usage": True}))
         assert (
-            chunks[-1]["choices"] == []
-            and chunks[-2]["choices"][0]["finish_reason"] == c["finish_reason"]
+            chunks[-1]["choices"] == [] and chunks[-2]["choices"][0]["finish_reason"] == c["finish_reason"]
         )
         for field in ("reasoning_content", "content"):
             assert "".join(e["choices"][0]["delta"].get(field, "") for e in chunks[:-1]) == c[
@@ -244,8 +263,7 @@ def test():
     chunks = api(chat, dict(args, stream=True, tool_choice="required"))
     parts = [d for e in chunks for d in e["choices"][0]["delta"].get("tool_calls", [])]
     assert (
-        len(parts) > 1
-        and "".join(d["function"]["arguments"] for d in parts) == tc["function"]["arguments"]
+        len(parts) > 1 and "".join(d["function"]["arguments"] for d in parts) == tc["function"]["arguments"]
     )
     assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
     args["messages"].extend(
@@ -322,9 +340,7 @@ def test():
     after = memory()
     assert elapsed < 6 and [x[0] for x in after] == [x[0] for x in mem]
     record("memory_after_media", before=mem, after=after)
-    record(
-        "abort", next_request_seconds=elapsed, cold_match=True, health=api("/health", authorized=False)
-    )
+    record("abort", next_request_seconds=elapsed, cold_match=True, health=api("/health", authorized=False))
 
 
 if __name__ == "__main__":

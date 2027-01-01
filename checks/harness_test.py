@@ -186,6 +186,28 @@ class WireTest(unittest.TestCase):
         with self.assertRaises(Violation):
             parse(reply(result, False), RAW, body)
 
+    def test_live_clock_ignores_empty_frames_and_keepalives(self):
+        from unittest.mock import patch
+        from .validate_live import timed_stream
+
+        head = dict(model=BASE, id="x", created=1, object="text_completion", usage=None)
+        frames = [
+            dict(head, choices=[dict(index=0, text=text, finish_reason=None, logprobs=None)])
+            for text in ("", "中", "文")
+        ]
+        stop = dict(index=0, text="", finish_reason="stop", logprobs=None)
+        frames += [dict(head, choices=[stop], timings=TIMINGS), dict(head, choices=[], usage=usage())]
+
+        def call(_, body):
+            return reply(records(frames))
+
+        with patch("checks.validate_live.time.monotonic", side_effect=[2, 2.5, 3]):
+            result, first_ms, total = timed_stream(call, {})
+        self.assertEqual((result["choices"][0]["text"], first_ms, total), ("中文", 500, 1))
+        del frames[1:3]
+        with self.assertRaises(Violation):
+            timed_stream(call, {})
+
     def test_responses_completed_and_incomplete(self):
         for partial in (True, False):
             frames = response_frames(partial)
