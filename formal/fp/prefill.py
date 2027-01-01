@@ -10,20 +10,27 @@ from oracle import scalar
 
 # The PTX fragment interpretation is shared with fused.py. This additional
 # digest binds the reviewed warp loops, member ordering, and launch sequence.
-DIGEST = "bbc94de4f7919b0a880574d8804294964da4c46bead812102ccfb392bc1434a4"
+DIGEST = "dc3b60d8b781aba940a4aa9a0b1ef86d5a03a8688c0a2e79054749f1edea3bde"
 
 
-def bind(source, folder, extract):
+def bind(source, long_path, folder, extract):
     if sha256(source.encode()).hexdigest() != DIGEST:
         raise ValueError("review cuda/native_prefill.cuh against the score-free arithmetic proof")
     slices = {
         "stats": r"for \(int i = 0; i < 2; \+\+i\) \{\n        int h = .*?\n    }",
-        "mask": r"if \(key \+ Step > valid_end\) \{.*?\n        }",
+        "mask": r"if \(!Full && key \+ Step > valid_end\) \{.*?\n        }",
         "lane": r"for \(int j = 0; j < 4; \+\+j\) \{\n                int i = j % 2;.*?\n            }",
         "scale": r"x = scaled\(B\(x\)\);",
+        "panel": r"template <int Rows, int Keys, bool Values,.*?\n}",
     }
     for name, pattern in slices.items():
         (folder / f"replay_{name}.inc").write_text(extract(source, pattern))
+    (folder / "replay_address.inc").write_text(
+        extract(
+            long_path,
+            r"unsigned lane = threadIdx.x % 32;\n    unsigned s = __cvta_generic_to_shared.*?s \^= [^;]+;",
+        )
+    )
 
 
 def expected(facts):
@@ -42,6 +49,8 @@ def expected(facts):
                     cuts[name].replace("dot", raw).replace("peak", f"peak{h}").replace("denom", f"denom{h}")
                 )
                 facts[f"replay{end}.{dest} {expr}"] += 1
+                if end == 64:
+                    facts[f"full.{dest} {expr}"] += 1
     match = re.fullmatch(r"b\(\*\(b\(dot\),#(\d+)\)\)", cuts["score"])
     if not match:
         raise ValueError("unexpected upstream scale expression")
@@ -68,6 +77,119 @@ def peak_order(bits):
     ieee.prove(
         "prefill probability halves", z.And(z.Extract(15, 0, packed) == lo, z.Extract(31, 16, packed) == hi)
     )
+
+
+def inactive_packs():
+    """An omitted SWA vector contributes no mass. Dense PV still reads its +0 words."""
+    start, end, off = z.Ints("window_start window_end pack_base")
+    valid = z.And(0 <= start, start < end, end <= 4096, 0 <= off, off < 4096, off % 8 == 0)
+    active = z.And(off < end, off + 8 > start)
+    visible = z.Or(*(z.And(start <= off + j, off + j < end) for j in range(8)))
+    ieee.prove("SWA disjoint pack iff all eight keys are masked", z.Implies(valid, active == visible))
+
+    # The only transcendental fact needed for this optimization is exp(-inf)=+0.
+    neg, zero = z.fpMinusInfinity(ieee.F), ieee.f(0)
+    peak, partial, total = z.FPs("peak partial total", ieee.F)
+    exp = z.Function("exp32", ieee.F, ieee.F)
+    mass = exp(neg - peak)
+    domain = z.And(
+        exp(neg) == zero,
+        z.Not(z.fpIsNaN(peak)),
+        z.Not(z.fpIsInf(peak)),
+        z.Not(z.fpIsNaN(partial)),
+        z.Not(z.fpIsNegative(partial)),
+        z.fpGT(total, zero),
+    )
+    ieee.prove(
+        "SWA masked vector leaves sum unchanged and stores positive BF16 zero",
+        z.Implies(
+            domain,
+            z.And(
+                z.fpMax(peak, neg) == peak,
+                mass == zero,
+                partial + mass == partial,
+                ieee.narrow(mass / total) == ieee.narrow(zero),
+            ),
+        ),
+    )
+
+
+def aligned_swa():
+    # 2047 cached keys, 256 queries. Only the GEMM's width increases.
+    # The final pack is wholly inactive or a partial load that stops
+    # before the new dot. Its last probability is +0 by inactive_packs.
+    j = z.Int("swa_query")
+    stop = 2047 + j + 1
+    start = z.If(stop > 2048, stop - 2048, 0)
+    off, extra = 2296, 2303
+    active = z.And(off < stop, off + 8 > start)
+    full_load = z.And(off + 8 <= stop, off + 8 > start)
+    partial_load = z.And(off < stop, off + 8 > stop, extra < stop)
+    ieee.prove(
+        "SWA 2304th dot excluded from all 256 softmax rows",
+        z.Implies(
+            z.And(0 <= j, j < 256),
+            z.And(
+                start == j,
+                stop - start == 2048,
+                extra >= stop,
+                z.Not(z.And(active, z.Or(full_load, partial_load))),
+            ),
+        ),
+    )
+    # This is the already-masked next V row from the dense computation.
+    # Numeric neutrality is unconditional on finite inputs. Track the
+    # precise exception to bit identity when the accumulator is -0.
+    acc, value = z.FP("pv_acc", ieee.F), z.FP("next_value", ieee.B)
+    finite = z.And(
+        z.Not(z.fpIsNaN(acc)), z.Not(z.fpIsInf(acc)), z.Not(z.fpIsNaN(value)), z.Not(z.fpIsInf(value))
+    )
+    zero = ieee.f(0)
+    result = z.fpFMA(ieee.RN, zero, ieee.widen(value), acc)
+    change_sign = z.And(z.fpIsZero(acc), z.fpIsNegative(acc), z.Not(z.fpIsNegative(value)))
+    ieee.prove(
+        "SWA zero-probability FMA preserves numeric value, tracks signed zero",
+        z.Implies(finite, z.And(z.fpEQ(result, acc), result == z.If(change_sign, zero, acc))),
+    )
+
+
+def full_stripes():
+    """Eliminating validity checks must preserve every load, score and PV tile."""
+    past, count, query, split, index = z.Ints("past count query split index")
+    n, end = past + count, past + query + 1
+    domain = z.And(
+        past >= 8192,
+        1 <= count,
+        count <= 512,
+        n <= 1048576,
+        0 <= query,
+        query < count,
+        0 <= split,
+        split < (n + 4095) / 4096,
+        0 <= index,
+        index < 4096,
+    )
+    full = split < past / 4096
+    key = split * 4096 + index
+    ieee.prove(
+        "Full stripe is history for every active query",
+        z.Implies(z.And(domain, full), z.And(key < past, key < end, (split + 1) * 4096 <= n)),
+    )
+    for step in (64, 32):
+        base = key / step * step
+        tile = base + index % step / 16 * 16
+        mask = z.And(z.Not(full), base + step > end, key >= end)
+        ieee.prove(
+            f"Full and tail step {step} preserve K/V, mask and PV predicate",
+            z.Implies(
+                domain,
+                z.And(
+                    z.Or(full, key < n) == (key < n),
+                    mask == (key >= end),
+                    z.Or(full, tile < end) == (tile < end),
+                ),
+            ),
+        )
 
 
 def warp_maps():

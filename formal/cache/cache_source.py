@@ -26,6 +26,11 @@ ops = (CUDA / "ops.cuh").read_text()
 draft = (CUDA / "draft_ops.cuh").read_text()
 native = (CUDA / "native_attention.cuh").read_text()
 prefill = (CUDA / "native_prefill.cuh").read_text()
+long_kernel = (CUDA / "native_long.cuh").read_text()
+SWA_PAD = numbers(native, r"if \(local && !narrow && n == (\d+) && skip \+ ld <= past \+ t\)")
+SM_ALIGN = numbers(prefill, r"__align__\((\d+)\) unsigned short sm")
+STORE_MASK = numbers(prefill, r"col \^ \(\(r & (\d+)\) \* lanes\)")
+LOAD_MASK, LOAD_SHIFT = numbers(long_kernel, r"s \^= \(lane & (\d+)u\) << (\d+);")
 PREFILL_WIDE_MIN, PREFILL_WIDE_START, PREFILL_MIN, PREFILL_START = numbers(
     native, r"if \(!local && \(\(t >= (\d+) && past >= (\d+)\) \|\| \(t >= (\d+) && past >= (\d+)\)\)\)"
 )
@@ -163,10 +168,10 @@ def verify_sources():
     )
     reviewed(
         "target attention indexing",
-        "d5139da6759789f104fa48e0996a78aa2023d90e660de27241cbf30c0eb4676b",
+        "08f3b7ff53ab7d2b3652323c577764bc543f6ca51475959f7744a5c42db452ec",
         fragment(native, "constexpr int heads", "__device__ __forceinline__ float scaled"),
         native[native.index("__host__ __device__ constexpr int ceildiv") :],
-        (CUDA / "native_long.cuh").read_text(),
+        long_kernel,
         prefill,
     )
     reviewed(

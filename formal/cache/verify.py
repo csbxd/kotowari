@@ -16,6 +16,8 @@ from cache_source import (
     HISTORY,
     HOST_FULL,
     LANES,
+    LOAD_MASK,
+    LOAD_SHIFT,
     LONG,
     MEDIA_KIND,
     NORM_CELLS,
@@ -27,9 +29,12 @@ from cache_source import (
     PREFILL_WIDE_START,
     RING,
     SCORES,
+    SM_ALIGN,
     STAT_ROWS,
     STAT_STEP,
+    STORE_MASK,
     STRIPE,
+    SWA_PAD,
     THREADS,
     TILE_FAR,
     TILE_LIMIT,
@@ -69,6 +74,8 @@ def check(label, premises, goal, *, mutant=False):
             "pos rows commit key query head saved_end shared media_start kind prior_kind "
             "patches previous packed skipped previous_other other_patches"
         )
+        coords += z.BitVecs("shared_base vector_row vector_col", 32)
+        coords += z.Ints("part grid_y column begin end tile_begin tile")
         witness = ", ".join(f"{a}={model[a]}" for a in coords if model[a] is not None)
         print(f"counterexample: {label} ({witness})")
     else:
@@ -490,7 +497,7 @@ def draft_taps():
         "draft tap and rank ownership",
         [between(layer, 0, 52), between(channel, 0, h), between(rank, 0, 2)],
         z.And(
-            (layer % 12 == 1) == z.Or(*(layer == l for l in (1, 13, 25, 37, 49))),
+            (layer % 12 == 1) == z.Or(*(layer == tap for tap in (1, 13, 25, 37, 49))),
             ((i - rank * dh) % 2**32 < dh) == between(i - rank * dh, 0, dh),
             z.Implies(layer % 12 == 1, z.Xor(between(i, 0, dh), between(i - dh, 0, dh))),
         ),
@@ -583,14 +590,21 @@ def target_mask():
             offset = first if narrow else 0
             left, right = first - offset, end - offset
             col = k - (p - past + skip + offset)
-            selected = z.And(between(col, 0, stride), between(col, left, right))
+            # Batch and its logical end are frozen before the aligned GEMMs.
+            pad = z.And(local, not narrow, n == SWA_PAD, skip + stride <= past + t)
+            gemm_n = z.If(pad, stride, n)
+            selected = z.And(between(col, 0, stride), offset + col < gemm_n, between(col, left, right))
             check(
                 f"Batch mask, local={local}, narrow={narrow}",
                 domain,
                 z.And(
                     0 <= skip,
-                    skip + n <= past + t,
-                    n <= bound,
+                    n <= gemm_n,
+                    skip + gemm_n <= past + t,
+                    gemm_n <= bound,
+                    z.Implies(not narrow, gemm_n <= stride),
+                    z.Implies(local, ceildiv(stride, STRIPE) == 1),
+                    z.Implies(pad, z.And(local, not narrow, u + rows < t)),
                     bound <= CAP,
                     stride <= capacity,
                     stride % 16 == 0,
@@ -613,6 +627,38 @@ def target_mask():
                     ),
                 )
             if local and not narrow:
+                extra = p - past + skip + n
+                check(
+                    "wide SWA aligned GEMM uses the next prepared row",
+                    [*domain, pad],
+                    z.And(
+                        rows == 256,
+                        n == 2303,
+                        gemm_n == 2304,
+                        extra == p + u + rows,
+                        between(extra, p, p + t),
+                        skip + gemm_n <= chunk + WINDOW,
+                        right <= n,
+                        z.Implies(k == extra, z.And(z.Not(selected), z.Not(visible(True)))),
+                    ),
+                )
+                check(
+                    "SWA padding is disabled at the final tile",
+                    domain,
+                    pad == z.And(start >= 2047, rows == 256, u + rows < t),
+                )
+                check(
+                    "ignoring SWA skip when testing available KV",
+                    [*domain, p == 2047, t == 512, tile == 256, u == 256, j == 511, n == SWA_PAD],
+                    z.Implies(stride <= past + t, skip + stride <= past + t),
+                    mutant=True,
+                )
+                check(
+                    "extending the SWA mask with the aligned GEMM",
+                    [*domain, pad, p == 2047, t == 257, tile == 256, u == 0, j == 255, k == extra],
+                    between(col, left, right + gemm_n - n) == visible(True),
+                    mutant=True,
+                )
                 check(
                     "off-by-one mask",
                     [*domain, u == 0, t == 17, tile == 256],
@@ -860,6 +906,7 @@ def attention_storage():
     whole = z.And(off + LANES <= hi, off + LANES > lo)
     tail = z.And(off < hi, off + LANES > hi, off + x % LANES < hi)
     reads = z.Or(whole, tail)
+    active = z.And(off < hi, off + LANES > lo)
     check(
         "softmax stripe and Pack coverage",
         [*legal, between(x, 0, ld), 0 <= lo, lo < hi, hi <= ld],
@@ -868,9 +915,27 @@ def attention_storage():
             step < STRIPE // (THREADS * LANES),
             off + x % LANES == x,
             off + LANES <= ld,
-            z.Implies(between(x, lo, hi), reads),
+            # The wide SWA specialization skips a whole disjoint pack.
+            z.Implies(between(x, lo, hi), z.And(active, reads)),
             z.Implies(reads, x < hi),
         ),
+    )
+    # SkipEmpty is confined to the one-stripe wide SWA launch. A skipped
+    # vector has no active lanes; the dense PV operand still gets all zeros.
+    one = [*legal, segments == 1, between(x, 0, ld), 0 <= lo, lo < hi, hi <= ld]
+    check(
+        "SWA skips exactly disjoint packs",
+        one,
+        z.And(
+            active == z.Or(*(between(off + i, lo, hi) for i in range(LANES))),
+            z.Implies(z.Not(active), z.And(z.Not(reads), off < ld, off + LANES <= ld)),
+        ),
+    )
+    check(
+        "skipping a partially visible SWA pack",
+        [*one, ld == 2064, lo == 1, hi == 2049, x == 1],
+        z.Implies(between(x, lo, hi), z.And(off >= lo, off + LANES <= hi)),
+        mutant=True,
     )
     # Dot and PV enumerate the same columns. The inverse map includes the
     # partial tile staged through load_kv and the row-specific split size.
@@ -921,6 +986,119 @@ def attention_storage():
     )
 
 
+def packed_vectors():
+    # panel() permutes BF16 column offsets. load16() instead XORs an
+    # absolute 32-bit shared byte address. Covers both ldmatrix variants.
+    base, r, col = z.BitVecs("shared_base vector_row vector_col", 32)
+    bounds = [
+        z.URem(base, SM_ALIGN) == 0,
+        z.ULE(base, 2**32 - 128 * DIM * 2),
+        z.ULT(r, 128),
+        z.ULT(col, DIM),
+        z.URem(col, LANES) == 0,
+    ]
+    dst = col ^ ((r & STORE_MASK) * LANES)
+    written = base + 2 * (r * DIM + dst)
+    element = z.BitVec("element", 32)
+    physical = z.LShR(written + 2 * element - base, 1)
+    row = z.UDiv(physical, DIM)
+    decoded = z.URem(physical, DIM) ^ ((row & STORE_MASK) * LANES)
+    check(
+        "packed 16-byte vector inverse and half-row isolation",
+        [*bounds, z.ULT(element, LANES)],
+        z.And(
+            row == r,
+            decoded == col + element,
+            z.ULE(dst + LANES, DIM),
+            z.LShR(dst, 6) == z.LShR(col, 6),
+            z.URem(written, 16) == 0,
+        ),
+    )
+    # In each 16x16 tile, lanes 0..15 and 16..31 carry its left
+    # and right eight-element vectors, respectively.
+    y, x = r & ~15, col & ~15
+    lane = (r & 15) + z.LShR(col & 15, 3) * 16
+    dense = base + 2 * ((y + (lane & 15)) * DIM + x + z.LShR(lane, 4) * LANES)
+    loaded = dense ^ ((lane & LOAD_MASK) << LOAD_SHIFT)
+    check("packed load16 Q/K/V matches panel store", bounds, z.And(z.ULT(lane, 32), loaded == written))
+    check(
+        "omitting packed load address XOR",
+        [*bounds, base == 0, r == 1, col == 0],
+        dense == written,
+        mutant=True,
+    )
+
+
+def stripe_dispatch(domain, history, n, m, segments, packed):
+    # Full=true and Full=false are distinct launches with independent
+    # blockIdx.y values. The tail can straddle one more stripe boundary.
+    full = history / STRIPE
+    tail = segments - full
+    check(
+        "streaming nonempty grids and split boundary",
+        domain,
+        z.And(
+            full >= 1,
+            full < segments,
+            segments <= THREADS,
+            1 <= tail,
+            tail <= 2,
+            full * STRIPE <= history,
+            history < (full + 1) * STRIPE,
+        ),
+    )
+    y, part, channel = z.Ints("grid_y part channel")
+    launch = z.Bool("full_history")
+    split = y + z.If(launch, 0, full)
+    lo = split * STRIPE
+    hi = z.If(launch, lo + STRIPE, small(lo + STRIPE, n))
+    check(
+        "streaming disjoint grids and contiguous key intervals",
+        [*domain, between(y, 0, z.If(launch, full, tail))],
+        z.And(
+            between(split, 0, segments),
+            (split < full) == launch,
+            z.If(split < full, split, split - full) == y,
+            lo < hi,
+            hi == z.If(split + 1 == segments, n, (split + 1) * STRIPE),
+            z.Implies(launch, z.And(hi <= history, hi <= p + j, hi <= n)),
+        ),
+    )
+    # Invert the launch map for any global split, and check both
+    # [head_row,split] and [split,head_row,channel] addressing.
+    first = part < full
+    local = z.If(first, part, part - full)
+    dest = local + z.If(first, 0, full)
+    pv = (dest * m + packed) * DIM + channel
+    partial = packed * segments + dest
+    check(
+        "streaming split inverse, peak, sum and PV merge",
+        [*domain, between(part, 0, segments), between(channel, 0, DIM)],
+        z.And(
+            between(local, 0, z.If(first, full, tail)),
+            dest == part,
+            partial == packed * segments + part,
+            partial < m * segments,
+            pv == part * (m * DIM) + packed * DIM + channel,
+            pv < m * segments * DIM,
+        ),
+    )
+    check(
+        "rounding partial history up exposes a future key",
+        [*domain, p == 3 * STRIPE - 2, t == 256, j == 0, k == p + 1],
+        z.Implies(k / STRIPE < ceildiv(history, STRIPE), visible(False)),
+        mutant=True,
+    )
+    wrong = [*domain, p == 2 * STRIPE, t == 256, j == 0, packed == 1, part == full]
+    check("omitting tail split offset", wrong, local == part, mutant=True)
+    check(
+        "using launch-local width for peak/sum",
+        wrong,
+        packed * tail + dest == packed * segments + part,
+        mutant=True,
+    )
+
+
 def streaming_prefill():
     # Native prefill recomputes each score for the peak, denominator and
     # output. The first two passes share a launch shape. The third changes
@@ -954,7 +1132,20 @@ def streaming_prefill():
             m * (segments * DIM + 2) * 4 <= WORKSPACE,
         ),
     )
+    batch_index = z.Int("batch_index")
     for condition, width, count in ((near, 512, 64), (z.Not(near), 128, 256)):
+        first = batch_index * width
+        last = small(first + width, t)
+        batches = ceildiv(t, width)
+        check(
+            f"streaming {width}-query batch partition",
+            [*domain, condition, between(batch_index, 0, batches)],
+            z.And(
+                first < last,
+                last == z.If(batch_index + 1 == batches, t, (batch_index + 1) * width),
+                between(j, first, last) == (u == first),
+            ),
+        )
         check(
             f"streaming {width}-query workspace",
             [*domain, condition],
@@ -970,19 +1161,8 @@ def streaming_prefill():
         TILE_NEAR * HEADS * (ceildiv(p + t, STRIPE) * DIM + 2) * 4 <= WORKSPACE,
         mutant=True,
     )
-    # Peak and sum write [row, split]. PV writes [split, row, channel].
-    # Statistics begin after the largest of these three live prefixes.
-    part, channel = z.Ints("part channel")
-    pv = (part * m + packed) * DIM + channel
-    check(
-        "streaming partials, stats and merge",
-        [*domain, between(part, 0, segments), between(channel, 0, DIM)],
-        z.And(
-            packed * segments + part < m * segments * DIM,
-            pv == part * (m * DIM) + packed * DIM + channel,
-            pv < m * segments * DIM,
-        ),
-    )
+    history = p + u
+    stripe_dispatch(domain, history, n, m, segments, packed)
 
     for mode, group, step, planes in (
         ("peak/sum", STAT_ROWS, STAT_STEP, 1),
@@ -1003,6 +1183,15 @@ def streaming_prefill():
                 end == p + j + 1,
             ),
         )
+        # Remaining rows in a partial CTA are whole inactive warps.
+        # They never publish a partial or read a valid row's statistics.
+        bx, w = z.Ints("grid_x warp")
+        first = bx * group + w * HEADS
+        check(
+            f"streaming {mode} tail CTA head guard",
+            [*domain, between(bx, 0, ceildiv(m, group)), between(w, 0, 2 * group // 32)],
+            z.And((first < m) == (first + HEADS <= m), (first + h < m) == (first < m)),
+        )
         # Reconstruct the two adjacent keys of a register pair. This
         # also covers padded keys in a final, incomplete panel.
         split = k / STRIPE
@@ -1013,8 +1202,10 @@ def streaming_prefill():
         lane = (h % 8) * 4 + (k % 8) / 2
         pair_index = h / 8 + (k % 16) / 8 * 2
         pair = tile + (lane % 4) * 2 + (pair_index / 2) * 8
-        visited = z.And(between(split, 0, segments), key < small(key0 + STRIPE, n))
-        applies = z.And(visited, tile < end if planes == 2 else True)
+        full = split < history / STRIPE
+        stop = z.If(full, key0 + STRIPE, small(key0 + STRIPE, n))
+        visited = z.And(between(split, 0, segments), key < stop)
+        applies = z.And(visited, z.Or(full, tile < end) if planes == 2 else True)
         check(
             f"streaming {mode} register pairs",
             [between(h, 0, HEADS)],
@@ -1028,13 +1219,16 @@ def streaming_prefill():
         # Substitute the proved register-key and query-row identities.
         cutoff = p + j + 1
         selected = z.And(
-            visited, tile < cutoff if planes == 2 else True, z.Or(key + step <= cutoff, k < cutoff)
+            visited,
+            z.Or(full, tile < cutoff) if planes == 2 else True,
+            z.Or(full, key + step <= cutoff, k < cutoff),
         )
         check(
             f"streaming {mode} causal mask and tail",
             domain,
             z.And(
                 selected == visible(False),
+                z.Implies(z.And(visited, full), z.And(key + step <= n, key + step <= cutoff)),
                 z.Implies(between(k, 0, n), z.And(visited, key <= k, k < key + step)),
             ),
         )
@@ -1050,6 +1244,7 @@ def streaming_prefill():
         cursor = panel % 2
         width = planes * step
         sm_rows = max(group, 2 * width)
+        pitch = DIM if planes == 2 else DIM + 8
         check(
             f"streaming {mode} double buffer",
             [*domain, visited],
@@ -1068,7 +1263,8 @@ def streaming_prefill():
             cta = 2 * group
             d = DIM // LANES
             r, col = index / d, index % d * LANES
-            off = z.If(base + r < bound, base + r, 0) * DIM + col
+            valid = z.Or(full if tag == "KV" else False, base + r < bound)
+            off = z.If(valid, base + r, 0) * DIM + col
             plane = z.Int("plane")
             start = 0 if tag == "Q" else cursor * width
             dest = start + plane * count + r
@@ -1083,13 +1279,20 @@ def streaming_prefill():
                 z.And(
                     index / cta < count * d // cta,
                     index / cta * cta + index % cta == index,
+                    valid == (base + r < bound),
                     0 <= off,
                     off + LANES <= bound * DIM,
                     col + LANES <= DIM,
                     between(dest, 0, sm_rows),
                     (dest - start) / count == plane,
                     (dest - start) % count == r,
-                    (dest * (DIM + 8) + col) % LANES == 0,
+                    (dest * pitch + col) % LANES == 0,
+                    # Every packed tile starts on a whole 16-row boundary;
+                    # its local row has the low bits used by load16.
+                    (dest - r) % 16 == 0,
+                    dest % 8 == r % 8,
+                    sm_rows <= 128,
+                    sm_rows * pitch * 2 == (32768 if planes == 2 else 34816),
                 ),
             )
 
@@ -1133,6 +1336,7 @@ def main():
     shared_buffers()
     attention_storage()
     long_attention()
+    packed_vectors()
     streaming_prefill()
     draft_mask()
 

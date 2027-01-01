@@ -41,8 +41,14 @@ class ReductionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ra.denominator(x.bfloat16(), 256, 8)
 
+    def test_swa_padding(self):
+        self.assertEqual(list(ra.tiles(2304, True))[-1], (2048, 2304, 1, 2304))
+        self.assertEqual(list(ra.tiles(2305, True))[-2], (2048, 2304, 1, 2305))
+        self.assertEqual(list(ra.tiles(2305, True))[-1], (2304, 2305, 257, 2305))
+        self.assertEqual(list(ra.tiles(2305, False))[-2], (2048, 2304, 0, 2304))
+
     def test_visibility(self):
-        n = 2051
+        n = 2305
         rows = torch.arange(n)
         gap = rows[:, None] - rows
         for local in (False, True):

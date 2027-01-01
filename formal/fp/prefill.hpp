@@ -16,7 +16,8 @@ unsigned __bfloat16_as_ushort(B b) {
     return unsigned(halfwords.size() - 1);
 }
 
-template <Stage Mode, int Step> void panel(int lane, int key, int valid_end, const float2 *stats) {
+template <Stage Mode, int Step, bool Full = false>
+void panel(int lane, int key, int valid_end, const float2 *stats) {
     constexpr int row = 0, m = 16, tiles = Step / 16;
     Expr r[2] = {0, 0}, peak[2], denom[2];
     Accum16 dot[tiles];
@@ -76,6 +77,13 @@ void trace() {
             panel<Output, 32>(lane, 0, end, stats);
             panel<Output, 32>(lane, 32, end, stats);
         }
+    }
+    stage = "full";
+    for (int lane = 0; lane < 32; ++lane) {
+        panel<PeakOnly, 64, true>(lane, 0, 64, stats);
+        panel<Denominator, 64, true>(lane, 0, 64, stats);
+        panel<Output, 32, true>(lane, 0, 64, stats);
+        panel<Output, 32, true>(lane, 32, 64, stats);
     }
 }
 } // namespace replay

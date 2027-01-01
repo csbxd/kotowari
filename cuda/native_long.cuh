@@ -14,9 +14,14 @@ struct Matrix16 {
 struct Accum16 {
     float2 pair[4];
 };
-template <bool Transpose> __device__ __forceinline__ Matrix16 load16(const unsigned short *m, int ld) {
+template <bool Transpose, bool Packed = false>
+__device__ __forceinline__ Matrix16 load16(const unsigned short *m, int ld) {
     unsigned lane = threadIdx.x % 32;
     unsigned s = __cvta_generic_to_shared(m + (lane % 16) * ld + (lane / 16) * 8);
+    // Packed panels start at 128-byte boundaries. Their 16-byte vectors are
+    // permuted within each half-row by the low three bits of the row index.
+    if constexpr (Packed)
+        s ^= (lane & 7u) << 4;
     Matrix16 a;
     if constexpr (Transpose)
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"

@@ -61,6 +61,8 @@ def engine_bindings(engine, attention, codec):
     )
     ordered(
         attention,
+        "active[i] = !SkipEmpty || (off < end && off + lanes > start);",
+        "v.x[l] = active[i] ? probability(a[i][l], sum) : B(0.f);",
         "out.x[i] = B(tile[w][lane * lanes + i]);",
         "z += part[p * stride + i];",
         "out[i] = B(z);",
@@ -69,6 +71,8 @@ def engine_bindings(engine, attention, codec):
         "if (!batch.local && batch.past >= 65536) return long_attention(q,k,v,out,score,batch,n,s);",
         "dot_narrow<<<",
         "score, CUDA_R_16BF, ld, CUBLAS_COMPUTE_32F",
+        "if (segments == 1 && batch.local && !batch.narrow)",
+        "softmax<All, true><<<",
         "softmax<All><<<",
         "softmax<Peak><<<",
         "merge_stats<true><<<",
@@ -84,6 +88,9 @@ def engine_bindings(engine, attention, codec):
         "int rows = std::min(t - u, tile), n = past + u + rows;",
         "Batch batch{past + u, rows, ceildiv(n, 16) * 16, false, false};",
         "prefill::run(q + u * A, k, v, out + u * A, work, batch, n, s);",
+        "Batch batch{start - skip, rows, ld, local, narrow};",
+        "if (local && !narrow && n == 2303 && skip + ld <= past + t) n = ld;",
+        "run(handle, q + u * A, k + skip * dim, v + skip * dim, out + u * A, work, batch, n, s);",
     )
     ordered(
         codec,
@@ -129,7 +136,7 @@ def compile_trace(folder, ops, attention, codec, engine):
     softmax = extract(attention, r"enum Pass .*?template <bool Max> __global__ void merge_stats\(.*?\n}")
     long_path = (ROOT / "cuda/native_long.cuh").read_text()
     fused.check(long_path)
-    prefill.bind((ROOT / "cuda/native_prefill.cuh").read_text(), folder, extract)
+    prefill.bind((ROOT / "cuda/native_prefill.cuh").read_text(), long_path, folder, extract)
     softmax += "\n" + extract(
         long_path, r"__global__ void merge_dot_peaks\(.*?__global__ void sum_logits\(.*?\n}"
     )
@@ -227,7 +234,17 @@ def check_mutants(folder, reference, ops, attention, codec, engine):
     engine = change(engine, "ff && i > 0 && control != 0", "ff && i > 1 && control != 0")
     broken = compile_trace(folder, ops, attention, codec, engine)
     rejected = {key.partition(".")[0] for key in reference - broken}
-    expected = {stage for stage, *_ in faults} | {"short", "split", "long", "replay64", "schedule1_1"}
+    expected = {stage for stage, *_ in faults} | {
+        "aligned0",
+        "aligned255",
+        "short",
+        "split",
+        "swa",
+        "long",
+        "replay64",
+        "full",
+        "schedule1_1",
+    }
     if expected - rejected:
         raise ValueError(f"undetected semantic mutations: {expected - rejected}")
     print("MUTATIONS accepted reversed reduction, rejected", ", ".join(sorted(expected)))
@@ -250,6 +267,7 @@ def main():
         actual = compile_trace(Path(tmp), *sources)
         check_terms(reference, actual)
         print("COVER mv operand pairs for 3 widths x 16 row counts x raw/packed weights")
+        print("COVER Q/K/V panel stores and ldmatrix byte addresses, pitches 128/136 and both buffers")
         if args.mutations:
             del actual
             check_mutants(Path(tmp), reference, *sources)
@@ -257,6 +275,9 @@ def main():
     ieee.reduction_indices()
     ieee.fused_indices()
     prefill.peak_order(scale_bits)
+    prefill.inactive_packs()
+    prefill.aligned_swa()
+    prefill.full_stripes()
     prefill.warp_maps()
     ieee.counterexamples()
     print("Checked arithmetic at shared reduction interfaces. Backend and indexing obligations remain.")

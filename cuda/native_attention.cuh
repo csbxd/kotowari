@@ -77,15 +77,23 @@ enum Pass { All, Peak, Sum, Normalize };
 // Short rows stay in registers. A long row uses the *global* maximum for
 // every expf and the *global* sum for every division. In particular, never
 // round a rescaled or unnormalized per-stripe probability to BF16.
-template <Pass pass> __global__ void softmax(B *score, Batch batch, float2 *stats, float *part) {
+template <Pass pass, bool SkipEmpty = false>
+__global__ void softmax(B *score, Batch batch, float2 *stats, float *part) {
+    static_assert(!SkipEmpty || pass == All);
     constexpr int steps = stripe / (threads * lanes);
     int row = blockIdx.x, j = row / heads, base = blockIdx.y * stripe;
     int start = batch.begin(j), end = batch.length(j);
     B *data = score + row * batch.stride;
     float a[steps][lanes], peak = -INFINITY, sum = 0;
+    bool active[steps];
 #pragma unroll
     for (int i = 0; i < steps; i++) {
         int off = base + (i * threads + threadIdx.x) * lanes;
+        // A disjoint pack only contributes -inf to max and +0 to the sum.
+        // Still write all its BF16 zeros for the dense PV operand.
+        active[i] = !SkipEmpty || (off < end && off + lanes > start);
+        if (!active[i])
+            continue;
         Pack v{};
         if (off + lanes <= end && off + lanes > start)
             v = read8(data + off);
@@ -113,6 +121,8 @@ template <Pass pass> __global__ void softmax(B *score, Batch batch, float2 *stat
     } else {
 #pragma unroll
         for (int i = 0; i < steps; i++) {
+            if (!active[i])
+                continue;
 #pragma unroll
             for (int l = 0; l < lanes; l++) {
                 a[i][l] = weight(a[i][l], peak);
@@ -135,7 +145,7 @@ template <Pass pass> __global__ void softmax(B *score, Batch batch, float2 *stat
                     Pack v;
 #pragma unroll
                     for (int l = 0; l < lanes; l++)
-                        v.x[l] = probability(a[i][l], sum);
+                        v.x[l] = active[i] ? probability(a[i][l], sum) : B(0.f);
                     write8(data + off, v);
                 }
             }
@@ -257,7 +267,9 @@ inline void run(cublasHandle_t handle, const B *q, const B *k, const B *v, B *ou
                         CUDA_R_16BF, dim, &zero, score, CUDA_R_16BF, ld, CUBLAS_COMPUTE_32F,
                         CUBLAS_GEMM_DEFAULT));
     float *part = reinterpret_cast<float *>(score + score_capacity);
-    if (segments == 1) {
+    if (segments == 1 && batch.local && !batch.narrow) {
+        softmax<All, true><<<m, threads, 0, s>>>(score, batch, nullptr, nullptr);
+    } else if (segments == 1) {
         softmax<All><<<m, threads, 0, s>>>(score, batch, nullptr, nullptr);
     } else {
         float2 *stats = reinterpret_cast<float2 *>(part + m * segments);
@@ -327,6 +339,11 @@ inline void native_attention(cublasHandle_t handle, const B *q, const B *k, cons
         int n = start + rows - skip;
         int ld = ceildiv(narrow && local ? std::min(n, window) : n, 16) * 16;
         Batch batch{start - skip, rows, ld, local, narrow};
+        // A full SWA tile spans 2047 past and 256 current keys. Use the
+        // aligned GEMMs only if the next KV row is already in this chunk.
+        // Batch::length excludes that extra column from every softmax.
+        if (local && !narrow && n == 2303 && skip + ld <= past + t)
+            n = ld;
         run(handle, q + u * A, k + skip * dim, v + skip * dim, out + u * A, work, batch, n, s);
     }
 }

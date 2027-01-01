@@ -331,8 +331,12 @@ class Model:
         for path, stripes, start, end, stride in (
             ("short", 1, 0, 4096, 4096),
             ("local", 1, 3, 2051, 2064),
+            ("swa", 1, 19, 2067, 2080),
+            ("aligned0", 1, 0, 2048, 2304),
+            ("aligned255", 1, 255, 2303, 2304),
             ("split", 2, 0, 8192, 8192),
         ):
+            active = {k // 8 for k in range(start, end)}
             for s in range(stripes):
                 prefix = "" if stripes == 1 else f"s{s}"
                 if prefix:
@@ -350,6 +354,10 @@ class Model:
                             term = cuts[key].replace("dot", f"dot{i}")
                         elif key == "score":
                             continue  # -infinity is the max reduction seed
+                        elif path in ("swa", "aligned0", "aligned255") and i // 8 not in active:
+                            if key != "p":
+                                continue
+                            term = "b(#0)"  # exp(-inf - finite) / positive total
                         else:
                             term = cuts[key].replace(cuts["score"], scalar(float("-inf")))
                         self.facts[f"{path}.{field} {term}"] += 1

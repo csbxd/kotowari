@@ -147,6 +147,56 @@ void compare(int past, int t, bool local) {
         }
 }
 
+// Use the original 2303-key probabilities and replay PV in ascending
+// 16-key WMMA steps, accumulating in FP32 through the final BF16 cast.
+__global__ void replay_swa(const B *prob, const B *value, const B *actual, unsigned *bad) {
+    using namespace nvcuda::wmma;
+    __shared__ __align__(32) float tile[16 * 16];
+    int row = blockIdx.x * 16, col = blockIdx.y * 16;
+    fragment<accumulator, 16, 16, 16, float> acc;
+    fill_fragment(acc, 0.f);
+    for (int i = 0; i < 2304; i += 16) {
+        fragment<matrix_a, 16, 16, 16, B, row_major> a;
+        fragment<matrix_b, 16, 16, 16, B, row_major> b;
+        load_matrix_sync(a, prob + row * 2304 + i, 2304);
+        load_matrix_sync(b, value + i * 128 + col, 128);
+        mma_sync(acc, a, b, acc);
+    }
+    store_matrix_sync(tile, acc, 16, mem_row_major);
+    __syncwarp();
+    for (int i = threadIdx.x; i < 256; i += 32) {
+        int r = row + i / 16, dst = r * 128 + col + i % 16;
+        auto bits = __bfloat16_as_ushort(actual[dst]);
+        if (__bfloat16_as_ushort(prob[r * 2304 + 2303]) || (bits & 0x7f80) == 0x7f80 ||
+            bits != __bfloat16_as_ushort(B(tile[i])))
+            atomicMin(bad, unsigned(dst));
+    }
+}
+
+void check_swa(int past, int t) {
+    native_attention(handle, q, k, v, out, scratch, t, past, true, stream);
+    unsigned *bad;
+    CHECK(cudaMalloc(&bad, sizeof(unsigned)));
+    for (int u = 0; u + 256 < t; u += 256) {
+        int skip = past + u - 2047;
+        if (skip < 0)
+            continue;
+        // The one-stripe path leaves the normalized BF16 probabilities in scratch.
+        native_attn::run(handle, q + u * A, k + skip * 128, v + skip * 128, ref, scratch,
+                         {2047, 256, 2304, true, false}, 2303, stream);
+        CHECK(cudaMemsetAsync(bad, 0xff, sizeof(unsigned), stream));
+        replay_swa<<<dim3(256, 8), 32, 0, stream>>>(scratch, v + skip * 128, out + u * A, bad);
+        unsigned index;
+        CHECK(cudaMemcpyAsync(&index, bad, sizeof(index), cudaMemcpyDeviceToHost, stream));
+        CHECK(cudaStreamSynchronize(stream));
+        if (index != ~0u) {
+            fprintf(stderr, "SWA padding or PV mismatch past=%d t=%d tile=%d index=%u\n", past, t, u, index);
+            exit(1);
+        }
+    }
+    CHECK(cudaFree(bad));
+}
+
 void bench(int n, int t, bool local) {
     cudaEvent_t start, end;
     CHECK(cudaEventCreate(&start));
@@ -251,12 +301,19 @@ int main(int argc, char **argv) {
         head_probe(8191, t, false);
         head_probe(cap - t, t, false);
     }
+    // The first aligned tile ends immediately before a large future distractor.
+    probe(2047, 257, true, 255);
+    probe(0, 2305, true, 2303);
     probe(8192, 513, false, 512);
     head_probe(8192, 513, false);
     printf("BF16 rounding, normalization, masking and PV probes passed\n");
     fill<<<rows * A / 256, 256, 0, stream>>>(q, rows * A, 123);
     fill<<<cap / 2, 256, 0, stream>>>(k, cap * 128, 456);
     fill<<<cap / 2, 256, 0, stream>>>(v, cap * 128, 789);
+    check_swa(0, 2305);
+    for (int past : {0, 61, 1792, 2033, 2040, 2047})
+        check_swa(past, 4096);
+    printf("aligned SWA matches original probabilities and ascending FP32 WMMA PV\n");
     for (int t = 1; t <= 16; t++) {
         for (int past : {0, 61, 2040, 2047})
             compare(past, t, true);

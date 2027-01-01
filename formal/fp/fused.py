@@ -8,7 +8,7 @@ import re
 from hashlib import sha256
 from itertools import product
 
-LAYOUT = "c2451928a8edc8de7fadbe500abf4d27be87605c3a64c9b1ba84f4b3b9856ac3"
+LAYOUT = "c3c0edfa5e561e457060ef01eea1e061658ad71996802b65c27c216aa3efabd3"
 
 
 def fragments():

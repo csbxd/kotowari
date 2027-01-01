@@ -61,9 +61,12 @@ def aten_sum(x):
 
 
 def tiles(n, local):
-    """Absolute [query_start, query_end), first key of their common KV slice."""
+    """Absolute query and KV intervals, including any masked GEMM padding."""
     for a in range(0, n, 256):
-        yield a, min(a + 256, n), max(0, a + 1 - WINDOW) if local else 0
+        b = min(a + 256, n)
+        start = max(0, a + 1 - WINDOW) if local else 0
+        stop = b + 1 if local and b - start == 2303 and b < n else b
+        yield a, b, start, stop
 
 
 def checked_mask(mask, n, local):
@@ -74,11 +77,11 @@ def checked_mask(mask, n, local):
         visible &= positions[None] > positions[:, None] - WINDOW
     # Independently reconstruct the engine's relative [begin, end) in each tile.
     tiled = torch.zeros_like(visible)
-    for a, b, start in tiles(n, local):
+    for a, b, start, stop in tiles(n, local):
         end = positions[a:b, None] + 1 - start
         left = (end - WINDOW).clamp_min(0) if local else 0
-        keys = positions[: b - start]
-        tiled[a:b, start:b] = (left <= keys) & (keys < end)
+        keys = positions[: stop - start]
+        tiled[a:b, start:stop] = (left <= keys) & (keys < end)
     require(torch.equal(visible, tiled), "Tiled and absolute key sets disagree")
     expected = torch.zeros_like(mask[0, 0]).masked_fill(~visible, torch.finfo(BF).min)
     require(
@@ -209,8 +212,8 @@ def replay_context(module, q, k, v, mask, allowed, local):
     candidate = torch.empty_like(output[0])
     stats = Counter()
     example = None
-    for a, b, start in tiles(n, local):
-        keys = slice(start, b)
+    for a, b, start, stop in tiles(n, local):
+        keys = slice(start, stop)
         visible = allowed[a:b]
         reference = dots[:, a:b]
         kwargs = {"mask": mask[0, 0, a:b], "allowed": visible, "scale": module.scaling}
@@ -219,6 +222,9 @@ def replay_context(module, q, k, v, mask, allowed, local):
         # Entries outside the tile stay masked. The probabilities below
         # are checked against full native rows, including all masked keys.
         tile = narrow_dot(q, k) if narrow else rank_dot(q[a:b], k[keys])
+        if stop > b:
+            compact = rank_dot(q[a:b], k[start:b])
+            require(not mismatch(compact, tile[..., :-1]).any(), "SWA alignment changed a BF16 dot")
         changed = mismatch(reference[..., keys], tile) & visible[:, keys]
         dot_count = int(changed.sum())
         stats["qk_bf16"] += dot_count

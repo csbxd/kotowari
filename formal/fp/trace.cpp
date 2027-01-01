@@ -256,15 +256,15 @@ template <class Fn> void launch(string label, int width, int n, Fn fn) {
         fn();
     }
 }
-void attention(int segments, bool masked = false) {
+void attention(int segments, bool masked = false, bool skip_empty = false) {
     using namespace native_attn;
     static_assert(threads == 256 && stripe == 4096 && lanes == 8);
-    int width = masked ? 2064 : stripe * segments;
-    Batch batch{masked ? 2050 : width - 1, 1, width, masked, false};
+    int width = skip_empty ? 2080 : masked ? 2064 : stripe * segments;
+    Batch batch{skip_empty ? 2066 : masked ? 2050 : width - 1, 1, width, masked, false};
     auto data = inputs<B>("dot", width);
     std::vector<Expr> part(segments);
     float2 stats;
-    string path = masked ? "local" : segments == 1 ? "short" : "split";
+    string path = skip_empty ? "swa" : masked ? "local" : segments == 1 ? "short" : "split";
     auto reduce = [&](auto kernel) {
         for (int i = 0; i < segments; ++i) {
             blockIdx.y = i;
@@ -273,7 +273,9 @@ void attention(int segments, bool masked = false) {
         }
         partition.clear();
     };
-    if (segments == 1)
+    if (skip_empty)
+        reduce(softmax<All, true>);
+    else if (segments == 1)
         reduce(softmax<All>);
     else {
         reduce(softmax<Peak>);
@@ -283,6 +285,24 @@ void attention(int segments, bool masked = false) {
         reduce(softmax<Normalize>);
     }
     outputs("p", data);
+}
+
+void aligned_swa() {
+    using namespace native_attn;
+    // Keep one physical row at a time. Its softmax interval must equal
+    // that of the original 256-row tile, independently of GEMM padding.
+    Batch tile{2047, 256, 2304, true, false};
+    for (int j : {0, 255}) {
+        Batch row{tile.past + j, 1, tile.stride, true, false};
+        if (row.begin(0) != tile.begin(j) || row.length(0) != tile.length(j))
+            throw std::runtime_error("SWA row mapping");
+        auto data = inputs<B>("dot", row.stride);
+        data.back() = B(Expr("next_kv_dot"));
+        blockIdx.y = 0;
+        launch("aligned" + to_string(j), threads, threads,
+               [&] { softmax<All, true>(data.data(), row, nullptr, nullptr); });
+        outputs("p", data);
+    }
 }
 // Exercise the fused kernels on a real long-row shape. The inlined PTX
 // contractions are cuts. fused.py checks the associated register maps.
@@ -329,6 +349,7 @@ void long_attention() {
     }
 }
 #include "prefill.hpp"
+#include "panel.hpp"
 #include "schedule.hpp"
 #include "mv.hpp"
 int main() {
@@ -399,9 +420,12 @@ int main() {
     emit("p", native_attn::probability(e, Expr("denom")));
     attention(1);
     attention(1, true);
+    attention(1, true, true);
+    aligned_swa();
     attention(2);
     long_attention();
     replay::trace();
+    panel_map::check();
     for (int strength : {0, 1})
         for (int rows : {1, 17})
             dispatch::Rank{}.run(strength, rows);
