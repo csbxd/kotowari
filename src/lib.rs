@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 pub const CAP: usize = 1_048_576;
 pub const VOCAB: usize = 202_048;
 pub const MODELS: [&str; 2] = ["coder393", "coder393-sp"];
@@ -14,5 +16,35 @@ pub struct ImageInput {
     pub start: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct Prompt {
+    pub ids: Vec<u32>,
+    pub images: Vec<ImageInput>,
+    pub variant: (u8, f32),
+    pub cache_key: String,
+}
+
+pub struct Normalized {
+    pub body: Value,
+    pub schemas: Value,
+    pub forced: Vec<String>,
+    pub cache_key: String,
+}
+pub struct Prepared {
+    pub body: Value,
+    pub prompt: Prompt,
+    pub schemas: Value,
+    pub forced: Vec<Vec<u32>>,
+}
+
+pub struct Token {
+    pub id: u32,
+    pub probs: Option<Vec<(u32, f64)>>,
+}
+
 pub mod assets;
+pub mod channels;
 pub mod media;
+pub mod render;
+pub mod request;
+pub mod responses;
