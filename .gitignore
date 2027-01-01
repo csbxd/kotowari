@@ -40,3 +40,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+
+# Rust host and service
+/target/
