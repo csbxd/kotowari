@@ -79,6 +79,38 @@ class NativeVisionTest(unittest.TestCase):
         self.assertFalse(reproduced_reduction("layer.0.output.bf16", packed))
         self.assertFalse(reproduced_reduction("normalized.bf16", {**packed, "different": 1}))
 
+    def test_replay_verdict_checks_every_field(self):
+        from checks.audit import vision
+
+        exact = {"exact": True, "different": 0, "nonfinite_pairs": 0}
+        changed = {"exact": False, "different": 1, "nonfinite_pairs": 0}
+        fields = {k: dict(exact, same_operands=exact.copy()) for k in layout(2, 2)}
+        key = "layer.3.attention.bf16"
+        fields[key] = dict(changed, same_operands=changed)
+        check = {"method": "query_tiles_and_softmax_tree", "exact": True, "different": 0}
+        report = {
+            "fields": fields,
+            "preprocess_only": False,
+            "image_grid_thw": [[1, 2, 2]],
+            "first_divergence": key,
+            "strict_bit_exact": False,
+            "status": "reproduced_by_reduction",
+            "reduction_checks": {key: check},
+            "local_divergences": [key],
+            "unexplained_local": [],
+        }
+        self.assertEqual(vision(report)["reproduced"], 1)
+        for altered in [
+            {"fields": {key: fields[key]}},
+            {"local_divergences": []},
+            {"unexplained_local": [key]},
+            {"reduction_checks": {key: {**check, "method": "unverified"}}},
+            {"fields": {**fields, key: {**fields[key], "nonfinite_pairs": 1}}},
+            {"fields": {**fields, key: {**fields[key], "error": "missing"}}},
+        ]:
+            with self.assertRaises(ValueError):
+                vision({**report, **altered})
+
     def test_raw_rpc_output(self):
         dest = self.root / "rpc"
         rows = np.arange(6656, dtype="<f4").tobytes()

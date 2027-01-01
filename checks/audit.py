@@ -8,7 +8,7 @@ import argparse
 import json
 from pathlib import Path
 
-from .compare_traces import require
+from .compare_traces import require, unique
 from .native_text_coverage import run as coverage
 
 RELEASE = "3e1508a670e83a619ee9b7d932455bfc4b752ede"
@@ -16,7 +16,7 @@ MANIFEST = "e78663de494014c0e985e81746fa8dbb6fe43227af3e3a91bda5abd53d1372dd"
 
 
 def read(path):
-    return json.loads(path.read_bytes())
+    return json.loads(path.read_bytes(), object_pairs_hook=unique)
 
 
 def model(record):
@@ -75,20 +75,70 @@ def native(folder):
             "Missing or incompatible recorded video features",
         )
     if "sha256_image" in source:
-        vision = read(folder / "vision.json")
+        snapshot = vision(read(folder / "vision.json"))
         require(
-            vision["strict_bit_exact"] and len(vision["fields"]) == 463,
-            "Missing or non-exact image comparison",
-        )
-        require(
-            all(item["exact"] and not item["different"] for item in vision["fields"].values()),
-            "Vision stage was not exact",
+            snapshot["status"] == "bit_exact" and snapshot["stages"] == 463,
+            "The paired text comparison requires exactly equal image features",
         )
     return dict(
         tokens=report["tokens"],
         sp=report["sp"],
         logits=report["end_to_end"]["logits"],
         same_inputs=report["same_inputs"],
+    )
+
+
+def vision(record):
+    """Accept only complete bitwise comparisons or explicitly replayed reductions."""
+    from .native_vision import layout, reproduced_reduction
+
+    [[t, h, w]] = record["image_grid_thw"]
+    fields = record["fields"]
+    require(
+        t == 1 and not record["preprocess_only"] and fields.keys() == layout(h, w).keys(),
+        "Incomplete vision stage coverage",
+    )
+    replay = "local_divergences" in record
+    changed, local = [], []
+    for name, row in fields.items():
+        for item in [row, row["same_operands"]] if replay else [row]:
+            require(
+                "error" not in item
+                and item.get("nonfinite_pairs") == 0
+                and type(item.get("different")) is int
+                and item["different"] >= 0
+                and item.get("exact") is (item["different"] == 0),
+                f"Invalid vision comparison at {name}",
+            )
+        if row["different"]:
+            changed.append(name)
+        if replay and row["same_operands"]["different"]:
+            local.append(name)
+    require(
+        record["strict_bit_exact"] is (not changed)
+        and record["first_divergence"] == next(iter(changed), None),
+        "Invalid direct verdict",
+    )
+    require(set(local) == set(record.get("local_divergences", [])), "Inconsistent replay verdict")
+    if changed or local:
+        checks = record.get("reduction_checks", {})
+        require(
+            changed
+            and local
+            and record["status"] == "reproduced_by_reduction"
+            and not record["unexplained_local"]
+            and checks.keys() == set(local)
+            and all(reproduced_reduction(k, checks[k]) for k in local),
+            "Unexplained vision differences",
+        )
+    else:
+        require(record["status"] == "bit_exact", "Expected an exact vision result")
+    return dict(
+        stages=len(fields),
+        tokens=h * w // 4,
+        status=record["status"],
+        direct_changed=len(changed),
+        reproduced=len(local),
     )
 
 
@@ -152,19 +202,29 @@ def slot(record):
 
 
 def api(record):
-    from .harness import SECTIONS
+    from .harness import SECTIONS, invalid_cases
 
     require(set(record["selected"]) == set(SECTIONS), "Incomplete harness run")
     required = {"ready", "after", "unauthenticated", *SECTIONS}
     required -= {"errors", "tools"}
     required.update({"opencode.read", "codex.read", "chat.tool", "responses.tool", "namespace.tool"})
+    required.update("reject." + case[0] for case in invalid_cases())
     require(required <= record["checks"].keys(), "Missing harness cases")
     require(record["checks_ok"] and all(c["ok"] for c in record["checks"].values()), "Protocol failure")
+    answers = {"chat.inline_tool", "history.chat", "vision.sp", "video.ab", "video.aa", "video.ba.sp"}
+    answers.update(f"vision.{order}" for order in ("A", "B", "AB", "BA"))
+    for client in ("codex", "opencode"):
+        answers.update({client, f"{client}.appended", f"{client}.reasoning_observed"})
+    for tool in ("opencode.read", "codex.read", "chat.tool", "responses.tool", "namespace"):
+        answers.update({f"{tool}.argument", f"{tool}.reply"})
+    require(answers <= record["answers"].keys(), "Missing tool, reasoning or media answer")
     require(
-        record["answers_ok"] and record["answers"] and all(record["answers"].values()),
+        record["answers_ok"] and all(value is True for value in record["answers"].values()),
         "A model answer differed",
     )
-    return dict(checks=len(record["checks"]), requests=len(record["requests"]))
+    return dict(
+        checks=len(record["checks"]), requests=len(record["requests"]), answers=len(record["answers"])
+    )
 
 
 def step_scores(record):
@@ -185,6 +245,7 @@ def step_scores(record):
     }
     if "million" in cases:
         expected["million"] = (1_048_576 - 40, 8)
+        expected["retrieval"] = (1_048_576 - 40, 8)
         require(cases["million"]["rows"] == 40, "Incomplete maximum context")
     require(
         len(record["cases"]) == len(expected) and cases.keys() == expected.keys(),
@@ -197,13 +258,23 @@ def step_scores(record):
         require(case["model"] == alias and case["scale"] == int(name == "sp"), "Wrong alias or scale")
         n = case["prompt"]
         require(n > 0 and (prefix is None or n == prefix) and case["width"] == width, "Wrong boundary")
+        require(case["draft_cached"] == n, "DFlash did not restore all prompt positions")
+        if name == "million":
+            require(1_000_000 <= case["serial_cached"] <= n - 4096, "Incorrect fork across 1M prefix")
+        else:
+            require(case["serial_cached"] == 0, "Unexpected cold cache hit")
         seen = restarts = 0
+        late_multi = False
         for limit, count in case["blocks"]:
             expected_limit = min(64 - (n + seen - 1) % 64, width, 40 - seen) if seen else 1
             require(limit == expected_limit and 1 <= count <= limit, "Invalid committed score count")
+            late_multi |= seen > 16 and count > 1
             seen += count
             restarts += count < limit and seen < case["rows"]
         require(5 < seen == case["rows"] <= 40 and case["restarts"] == restarts, "Missing rows")
+        require(seen == 40 or case["eos"] is True, "Truncated target score comparison")
+        if name == "million":
+            require(late_multi, "No late multi-row commit near capacity")
         require(len(bytes.fromhex(case["scores_sha256"])) == 32, "Bad target row digest")
         rows += seen
     require(cases["filters"]["restarts"] > 0, "No speculative rejection")
@@ -224,15 +295,18 @@ def step_scores(record):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="append", type=Path, default=[])
+    parser.add_argument("--vision", action="append", type=Path, default=[])
     parser.add_argument("--slot", type=Path)
     parser.add_argument("--api", type=Path)
     parser.add_argument("--step-scores", type=Path)
     args = parser.parse_args()
-    if not (args.native or args.slot or args.api or args.step_scores):
-        parser.error("supply --native DIR, --slot FILE, --step-scores FILE or --api FILE")
+    if not (args.native or args.vision or args.slot or args.api or args.step_scores):
+        parser.error("supply --native DIR, --vision FILE, --slot FILE, --step-scores FILE or --api FILE")
     report = {}
     if args.native:
         report["native"] = [native(path) for path in args.native]
+    if args.vision:
+        report["vision"] = [vision(read(path)) for path in args.vision]
     if args.slot:
         report["slot"] = slot(read(args.slot))
     if args.api:

@@ -77,7 +77,7 @@ Linux x86-64 上的 PyTorch 2.16.0+cu132 明确依赖 `nvidia-cublas==13.4.3.11`
 
 实测 N 从 4 到 72，每次增加 4。FC2 在 N 为 12 至 64 时，全部 50 层都与先舍入到 BF16 再加偏置的结果逐位相同。N 为 4、8、68、72 时没有一层满足该等式。系统 cuBLAS 13.8.0.4 在相同短行数下产生不同的带偏置结果，即使零偏置的输出仍完全相同。这些差异不能用浮点规约顺序解释。视觉塔使用原生库的 `EPILOGUE_BIAS`、1 MiB 工作区和仅允许 FP32 部分和的 `CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE`。不根据上述样本硬编码舍入条件。
 
-使用相同版本的库，独立运行 [CUDA 视觉塔](../cuda/vision.cuh) 对照 `code.png`、`circle.jpg`、`label.webp` 和将 `code.png` 缩放到 112×84 像素的 48 补丁样本。四张图片各 463 个张量均逐位一致。该结论仅覆盖这四张图片的视觉路径。最大网格的容量检查未做同尺寸原生数值对照。
+使用相同版本的库，独立运行 [CUDA 视觉塔](../cuda/vision.cuh) 对照 `code.png`、`circle.jpg`、`label.webp` 和将 `code.png` 缩放到 112×84 像素的 48 补丁样本。四张图片各 463 个张量均逐位一致。该结论仅覆盖这四张图片的视觉路径。最大网格另行使用完整 16 头的原生参考。
 
 ## 首个分歧和重放
 
@@ -99,14 +99,26 @@ Linux x86-64 上的 PyTorch 2.16.0+cu132 明确依赖 `nvidia-cublas==13.4.3.11`
 
 ## 最大网格与显存
 
-在 128 × 128 补丁网格上，16 个头的 BF16 全局分数需要 8 GiB，FP32 softmax 的临时结果还需要 16 GiB。若全部同时创建，连同权重和类型转换临时区，会超出单卡预算。仅在离线参考的全局层使用 `--head-batch 4` 分批调用原生 eager 函数。每头保留全部 16,384 个键，窗口层仍按原始 16 个头计算。选项和适用范围写入清单，重放须使用相同参数。
+128 × 128 补丁产生 4,096 个视觉位置。在原生 eager 全局注意力中，16 个头的 BF16 分数需要 8 GiB，两个 FP32 临时缓冲合计需要 32 GiB。离线对照采用 [PyTorch 的自定义 CUDA 内存池](https://docs.pytorch.org/docs/2.16/notes/cuda.html#using-custom-memory-allocators-for-cuda)，只对超大的分配使用 [CUDA 统一内存](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__MEMORY.html)。模型、头数、算子形状、数据类型和调用顺序不变。
+
+[分配器](../checks/vision_memory.cu)仅供离线参考加载。它不参与服务构建。该检查用 64 GB 主存的测试机，不能在限制为 32 GiB 的推理服务组内运行。每份完整轨迹约 33 GiB，采集、工作进程和重放合计需要约 100 GiB 磁盘空间。
 
 ```bash
-refenv/bin/python -m checks.native_vision --device cuda:0 --head-batch 4 \
+set -eu
+make build/vision_memory.so build/kotowari-trace
+refenv/bin/python -m checks.native_vision --device cuda:0 --managed \
     --out validation/max-hf tests/max.png
 refenv/bin/python -m checks.native_vision --reference validation/max-hf/max \
     --actual validation/max-worker --worker build/kotowari-trace \
-    --preprocessor target/release/kotowari --report validation/max-direct.json tests/max.png
+    --preprocessor target/release/kotowari --report validation/max-direct.json tests/max.png || test "$?" = 1
+refenv/bin/python -m checks.native_vision --device cuda:0 --managed \
+    --out validation/max-replay --replay validation/max-worker tests/max.png
+refenv/bin/python -m checks.native_vision --reference validation/max-hf/max \
+    --actual validation/max-worker --replay validation/max-replay/max \
+    --report validation/max-paired.json || test "$?" = 1
+refenv/bin/python -m checks.audit --vision validation/max-paired.json
 ```
 
-若出现位差，请保留首次报告，按前文的重放步骤再检查每个有差异的张量。头之间没有数学依赖，但批次大小可能改变矩阵乘的规约方式。因此该测试明确区分全局分头参考与完整 16 头调用。
+直接比较会保留所有位差。最后一步要求 463 个记录点完整、结果有限、重放对照与声明一致、每个局部差异都有相同输入上的逐位重现。缺失记录、错误的方法标签和未解释差异都会令检查失败。归因成立也不会把首次比较改成逐位相同。
+
+另可传 `--head-batch 4` 替换 `--managed` 进行独立诊断。该选项只对全局层分头，窗口层保持 16 头。每头仍保留全部可见键。最大网格的两种参考运行中，463 份文件全部摘要相同。早期试验若连窗口层也分组，第零层就会出现 8,095 项差异。对同一组 Q、K、V 检查得出，原始 16 头结果与工作进程完全一致，分成 4 头只影响 PV，QK 和概率位型均未变化。批次数改变时仍须核查规约树。

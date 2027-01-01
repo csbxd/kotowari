@@ -16,6 +16,10 @@ build/kotowari: build/engine.o build/attention.o
 build/kotowari-trace: build/engine-trace.o build/attention.o
 	$(NVCC) $(NVFLAGS) $^ $(BLAS_LIBS) -o $@
 
+# Only the unpartitioned PyTorch reference needs this on the maximum grid.
+build/vision_memory.so: checks/vision_memory.cu | build
+	$(NVCC) $(NVFLAGS) --shared -Xcompiler=-fPIC --cudart shared $< -o $@
+
 build/engine-trace.o: cuda/engine.cu $(wildcard cuda/*.cuh) | build
 	$(NVCC) $(NVFLAGS) -DKOTOWARI_TRACE -c $< -o $@
 

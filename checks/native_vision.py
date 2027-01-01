@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import patch
@@ -244,6 +244,33 @@ class Trace:
             value.copy_(torch.from_numpy(bits.copy()).view(torch.bfloat16).view_as(value))
 
 
+@contextmanager
+def managed_workspace(output):
+    """Use host-backed CUDA storage without changing the eager attention graph."""
+    import ctypes
+
+    import torch
+
+    path = Path("build/vision_memory.so").resolve(strict=True)
+    library = ctypes.CDLL(str(path))
+    library.vision_peak.restype = ctypes.c_uint64
+    library.vision_allocations.restype = ctypes.c_uint64
+    allocator = torch.cuda.memory.CUDAPluggableAllocator(str(path), "vision_malloc", "vision_free")
+    torch.cuda.empty_cache()
+    pool = torch.cuda.MemPool(allocator.allocator())
+    with torch.cuda.use_mem_pool(pool):
+        yield
+        torch.cuda.synchronize()
+    write_json(
+        output / "memory.json",
+        {
+            "library_sha256": digest(path),
+            "managed_allocations": library.vision_allocations(),
+            "managed_peak_bytes": library.vision_peak(),
+        },
+    )
+
+
 def capture(args):
     import torch
     from PIL import Image
@@ -286,13 +313,14 @@ def capture(args):
             else:
                 if model is None:
                     model = load_model(args.model, args.device)
-                trace_forward(
-                    model,
-                    batch.pixel_values.to(args.device),
-                    grid.to(args.device),
-                    write,
-                    getattr(args, "head_batch", None),
-                )
+                with managed_workspace(output) if getattr(args, "managed", False) else nullcontext():
+                    trace_forward(
+                        model,
+                        batch.pixel_values.to(args.device),
+                        grid.to(args.device),
+                        write,
+                        getattr(args, "head_batch", None),
+                    )
                 if torch.device(args.device).type == "cuda":
                     from .native_vision_blas import libraries, require_native_blas
 
@@ -489,6 +517,11 @@ def main():
     parser.add_argument("--model", type=Path, default=MODEL)
     parser.add_argument("--preprocess-only", action="store_true")
     parser.add_argument(
+        "--managed",
+        action="store_true",
+        help="use CUDA managed memory for the largest eager softmax buffers",
+    )
+    parser.add_argument(
         "--head-batch",
         type=int,
         choices=(1, 2, 4, 8),
@@ -504,6 +537,14 @@ def main():
     parser.add_argument("--report", type=Path, help="write full comparison to this JSON file")
     parser.add_argument("images", type=Path, nargs="*")
     args = parser.parse_args()
+    if args.managed and (
+        not args.out
+        or args.preprocess_only
+        or args.head_batch
+        or not args.device.startswith("cuda")
+        or len(args.images) != 1
+    ):
+        parser.error("--managed requires one unsplit CUDA --out forward")
     if args.head_batch and (not args.out or args.preprocess_only):
         parser.error("--head-batch requires a full --out forward")
     if args.out:
