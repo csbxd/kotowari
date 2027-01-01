@@ -1,56 +1,93 @@
-// One warp owns 256 adjacent BF16 words. Keep all low bytes and sign bits,
-// encode the upper seven exponent bits as 3-bit offsets plus up to 7 escapes.
-// Separate trailer array keeps each data plane 128-byte aligned.
+// A warp stores 256 BF16 words in a 384-byte body and a 16-bit header.
+// Low six bits give the exponent base. Upper bits are zero, a 1-based
+// position for one short escape, or a flag and a 9-bit spill record index.
+// A matrix outside this format is retained as native BF16.
 struct Matrix {
     unsigned char *data;
     int n, k;
     bool packed;
-    size_t bytes() const { return size_t(n) * k / 256 * (packed ? 400 : 512); }
+    static constexpr int slots = 512;
+    __host__ __device__ static constexpr size_t spill_start(size_t blocks) {
+        return (blocks * 386 + 15) & ~size_t(15);
+    }
+    size_t bytes() const {
+        size_t blocks = size_t(n) * k / 256;
+        return packed ? spill_start(blocks) + slots * sizeof(uint4) : blocks * 512;
+    }
 };
+// err[0] is the regular overflow/mismatch count, err[1] the per-matrix spill cursor.
+// Zero both before loading the first matrix and after a fallback. The successful
+// verification launch clears the cursor, so no extra launch or CPU read is needed.
 __global__ void encode(const unsigned short *w, unsigned char *dst, int blocks, int *err) {
     int b = (blockIdx.x * blockDim.x + threadIdx.x) / 32, i = threadIdx.x % 32;
     if (b >= blocks)
         return;
-    int mx = 7;
-    unsigned lo[2] = {}, cd = 0, hi[8];
+    unsigned mx = 7, hi[8], lo[2] = {}, cd = 0;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         unsigned u = w[b * 256 + i * 8 + j];
         hi[j] = (u >> 8) & 127;
-        mx = max(mx, int(hi[j]));
+        mx = max(mx, hi[j]);
         lo[j / 4] |= (u & 255) << (8 * (j % 4));
         cd |= (u >> 15) << (3 + 8 * (j % 4) + 4 * (j / 4));
     }
-    int base = __reduce_max_sync(0xffffffff, mx) - 7;
-    auto tail = (unsigned short *)(dst + size_t(blocks) * 384 + b * 16);
-    int cnt = 0;
+    unsigned base = __reduce_max_sync(0xffffffffu, mx) - 7;
+    unsigned n = 0, v = 0;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-        unsigned mask = __ballot_sync(0xffffffff, hi[j] < base);
-        int at = cnt + __popc(mask & ((1u << i) - 1));
-        if (hi[j] < base && at < 7)
-            tail[at + 1] = (hi[j] << 8) | (i * 8 + j);
-        cnt += __popc(mask);
         cd |= ((hi[j] - base) & 7) << (8 * (j % 4) + 4 * (j / 4));
+        if (hi[j] < base) {
+            n++;
+            v = (hi[j] << 8) | (i * 8 + j);
+        }
     }
-    if (!i) {
-        if (cnt > 7)
+    unsigned count = __reduce_add_sync(0xffffffffu, n);
+    if (base > 63 || count > 7) {
+        if (!i)
             atomicAdd(err, 1);
-        tail[0] = base + (min(cnt, 7) << 8);
+        return;
     }
-    auto d = dst + b * 384;
-    ((uint2 *)d)[i] = make_uint2(lo[0], lo[1]);
-    ((unsigned *)(d + 256))[i] = cd;
+    unsigned t = base;
+    if (count == 1) {
+        v = __reduce_or_sync(0xffffffffu, v);
+        if ((v >> 8) + 8 >= base)
+            t |= ((v & 255) + 1) << 6;
+    }
+    if (count && t == base) {
+        int idx = 0;
+        if (!i)
+            idx = atomicAdd(err + 1, 1);
+        idx = __shfl_sync(0xffffffffu, idx, 0);
+        if (idx >= Matrix::slots) {
+            if (!i)
+                atomicAdd(err, 1);
+            return;
+        }
+        t |= 0x8000u | (idx << 6);
+        auto tail = reinterpret_cast<unsigned short *>(dst + Matrix::spill_start(blocks) + idx * 16);
+        unsigned cnt = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            unsigned mask = __ballot_sync(0xffffffffu, hi[j] < base);
+            unsigned at = cnt + __popc(mask & ((1u << i) - 1));
+            if (hi[j] < base)
+                tail[at + 1] = (hi[j] << 8) | (i * 8 + j);
+            cnt += __popc(mask);
+        }
+        if (!i)
+            tail[0] = count;
+        // Every uint4 spill load reads all eight entries.
+        if (i > count && i < 8)
+            tail[i] = 0;
+    }
+    if (!i)
+        reinterpret_cast<unsigned short *>(dst + size_t(blocks) * 384)[b] = t;
+    auto d = dst + size_t(b) * 384;
+    reinterpret_cast<uint2 *>(d)[i] = {lo[0], lo[1]};
+    reinterpret_cast<unsigned *>(d + 256)[i] = cd;
 }
-__device__ __forceinline__ uint4 expand(const unsigned char *src, int blocks, int b, int i) {
-    auto d = src + size_t(b) * 384;
-    uint2 l = ((const uint2 *)d)[i];
-    unsigned c = ((const unsigned *)(d + 256))[i];
-    uint4 t = ((const uint4 *)(src + size_t(blocks) * 384))[b];
-    unsigned base = (t.x & 255) * 0x01010101u;
-    unsigned a = ((c & 0x07070707u) + base) | ((c << 4) & 0x80808080u);
-    unsigned h = (((c >> 4) & 0x07070707u) + base) | (c & 0x80808080u);
-    for (int j = 1; j <= int((t.x >> 8) & 255); j++) {
+__device__ __forceinline__ void patch_spill(uint4 t, unsigned i, unsigned &a, unsigned &h) {
+    for (int j = 1; j <= int(t.x & 255); ++j) {
         unsigned v = (j < 2 ? t.x : j < 4 ? t.y : j < 6 ? t.z : t.w) >> ((j & 1) * 16);
         if (((v >> 3) & 31) == i) {
             int shift = (v & 3) * 8;
@@ -59,6 +96,32 @@ __device__ __forceinline__ uint4 expand(const unsigned char *src, int blocks, in
                 h = (h & ~m) | x;
             else
                 a = (a & ~m) | x;
+        }
+    }
+}
+__device__ __forceinline__ uint4 expand(const unsigned char *src, int blocks, int b, unsigned i) {
+    auto d = src + size_t(b) * 384;
+    uint2 l = reinterpret_cast<const uint2 *>(d)[i];
+    unsigned c = reinterpret_cast<const unsigned *>(d + 256)[i];
+    unsigned t = reinterpret_cast<const unsigned short *>(src + size_t(blocks) * 384)[b];
+    unsigned base = (t & 63) * 0x01010101u;
+    unsigned a = ((c & 0x07070707u) + base) | ((c << 4) & 0x80808080u);
+    unsigned h = (((c >> 4) & 0x07070707u) + base) | (c & 0x80808080u);
+    if (t >= 64) {
+        if (t < 0x8000u) {
+            // The three-bit residue of a single short escape represents hi+8.
+            // Its selected byte is >=8, so this subtract never borrows.
+            unsigned pos = (t >> 6) - 1;
+            if ((pos >> 3) == i) {
+                unsigned bias = 8u << ((pos & 3) * 8);
+                if (pos & 4)
+                    h -= bias;
+                else
+                    a -= bias;
+            }
+        } else {
+            auto ext = reinterpret_cast<const uint4 *>(src + Matrix::spill_start(blocks));
+            patch_spill(ext[(t >> 6) & 511], i, a, h);
         }
     }
     return make_uint4(__byte_perm(l.x, a, 0x5140), __byte_perm(l.x, a, 0x7362), __byte_perm(l.y, h, 0x5140),
@@ -70,6 +133,8 @@ template <bool VERIFY> __global__ void unpack(const unsigned char *src, int bloc
         return;
     uint4 v = expand(src, blocks, tid / 32, tid % 32);
     if constexpr (VERIFY) {
+        if (!tid)
+            err[1] = 0;
         auto u = w[tid];
         if ((u.x ^ v.x) | (u.y ^ v.y) | (u.z ^ v.z) | (u.w ^ v.w))
             atomicAdd(err, 1);
@@ -87,7 +152,8 @@ __device__ __forceinline__ float warpsum(float a) {
     return a;
 }
 // Identical reduction order in all narrow cases. One load per 1..16 tokens.
-template <int T, bool Pack> __global__ void mv(Matrix w, const uint4 *x, float *y) {
+template <int T, bool Pack>
+__global__ void __launch_bounds__(128, Pack ? 6 : 1) mv(Matrix w, const uint4 *x, float *y) {
     int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (row >= w.n)
         return;

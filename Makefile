@@ -16,6 +16,9 @@ build/kotowari: build/engine.o build/attention.o build/decode.o
 build/native_attention_test: checks/native_attention_test.cu cuda/native_attention.cuh cuda/native_long.cuh cuda/native_prefill.cuh | build
 	$(NVCC) $(NVFLAGS) -Icuda $< $(BLAS_LIBS) -o $@
 
+build/codec_test: checks/codec_test.cu cuda/codec.cuh | build
+	$(NVCC) $(NVFLAGS) $< -o $@
+
 build/engine.o: cuda/engine.cu $(wildcard cuda/*.cuh) | build
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 

@@ -154,7 +154,7 @@ struct Rank {
                 bytes -= m.bytes();
                 m.packed = false;
                 fallback++;
-                CHECK(cudaMemsetAsync(bad, 0, 4, s));
+                CHECK(cudaMemsetAsync(bad, 0, 2 * sizeof(int), s));
                 fprintf(stderr, "native fallback rank=%d file_index=%d groups=%d\n", id, cur, overflow);
             } else {
                 unpack<true><<<(blocks + 3) / 4, 128, 0, s>>>(m.data, blocks, (uint4 *)wbuf, bad);
@@ -185,8 +185,8 @@ struct Rank {
         for (int i = 0; i < 64; i++)
             table[i] = float(1.0 / pow(500000., i / 64.));
         CHECK(cudaMemcpyToSymbol(freq, table, sizeof(table)));
-        bad = alloc<int>(1);
-        CHECK(cudaMemsetAsync(bad, 0, 4, s));
+        bad = alloc<int>(2);
+        CHECK(cudaMemsetAsync(bad, 0, 2 * sizeof(int), s));
         wbuf = alloc<B>(size_t(V / 4) * H);
         CHECK(cudaHostAlloc(&staging, size_t(5 * H) * H * 2, cudaHostAllocPortable));
         directions = alloc<float>(51 * H);
