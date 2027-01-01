@@ -2,6 +2,7 @@
 name = "kotowari"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 publish = false
 description = "Host and OpenAI-compatible API for the kotowari CUDA worker"
 
@@ -32,6 +33,7 @@ half = "2"
 clap = { version = "4", features = ["derive", "env"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 

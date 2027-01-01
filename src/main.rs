@@ -25,7 +25,7 @@ struct Cli {
 enum Command {
     /// Compare every BF16 payload with the published Coder393 SHA-256 manifest.
     Verify(Model),
-    /// Validate the checkpoint and write the worker's three indexes and SP data.
+    /// Check model layouts and SP data, then write the indexes. Use verify for full hashes.
     Prepare {
         #[command(flatten)]
         paths: Model,
@@ -68,7 +68,7 @@ enum Command {
 
 #[derive(Args)]
 struct Model {
-    /// BF16 directory containing config.json, tokenizer.json and the shards.
+    /// Coder393 BF16 directory. Render only reads tokenizer.json and chat_template.jinja.
     #[arg(long, env = "KOTOWARI_MODEL_DIR")]
     model: Option<PathBuf>,
 }

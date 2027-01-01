@@ -201,6 +201,7 @@ fn tokenizer() -> Tokenizer {
         ("Įį", 3),
         ("<|message|>", 200023),
         ("<|eot|>", 200008),
+        ("<|patch|>", 200092),
     ]
     .into_iter()
     .map(|(word, id)| (word.to_owned(), id))
@@ -259,11 +260,16 @@ async fn post_body(
     Ok((status, String::from_utf8(bytes.into())?))
 }
 
-#[tokio::test]
-async fn worker_streaming_usage_and_recovery() -> Result<()> {
-    use std::fs;
-    let dir = tempfile::tempdir()?;
-    let binary = crate::slot::mock_worker(dir.path(), &[200023, 0, 200008])?;
+async fn mock_server(
+    dir: &std::path::Path,
+    template: &str,
+) -> Result<(
+    String,
+    Arc<Api>,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let binary = crate::slot::mock_worker(dir, &[200023, 0, 200008])?;
     let slot = Slot::start(&binary, 8192, 8, 1.).await?;
     let config = Config {
         binary,
@@ -277,9 +283,117 @@ async fn worker_streaming_usage_and_recovery() -> Result<()> {
         spec: "off".into(),
     };
     let (auth, api, jobs) = fixture();
-    let renderer = Arc::new(Renderer::for_test(tokenizer(), "x")?);
+    let renderer = Arc::new(Renderer::for_test(tokenizer(), template)?);
     let (stop, shutdown) = watch::channel(false);
     let run = tokio::spawn(worker(slot, config, renderer, api.clone(), jobs, shutdown));
+    Ok((auth, api, stop, run))
+}
+
+#[tokio::test]
+async fn media_stream_handshake_and_disconnect() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::{fs, io::Cursor};
+
+    let dir = tempfile::tempdir()?;
+    let (auth, api, stop, run) = mock_server(dir.path(), "<|patch|>").await?;
+    let pid = dir.path().join("pid");
+    let before = fs::read(&pid)?;
+    let pause = dir.path().join("pause");
+    let trace = dir.path().join("commands");
+    let chat = "/v1/chat/completions";
+    let prompt = |bytes: &[u8]| {
+        json!({
+            "stream":true, "cache_prompt":false,
+            "messages":[{"role":"user","content":[{"type":"image_url",
+                "image_url":format!("data:image/png;base64,{}", STANDARD.encode(bytes))}]}]
+        })
+    };
+    let mut png = Cursor::new(Vec::new());
+    image::RgbImage::new(28, 28).write_to(&mut png, image::ImageFormat::Png)?;
+    let png = png.into_inner();
+    // Keep the header valid so the error comes from the slot's lazy decoder.
+    let idat = png.windows(4).position(|b| b == b"IDAT").unwrap();
+    let (status, body) = post_body(&api, &auth, chat, prompt(&png[..idat + 4])).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body)?["error"]["message"],
+        "Image decoding failed"
+    );
+
+    let blocked = async || -> Result<_> {
+        fs::write(&pause, "")?;
+        fs::write(&trace, "")?;
+        let request = Request::post(chat)
+            .header(header::AUTHORIZATION, &auth)
+            .body(Body::from(prompt(&png).to_string()))?;
+        let start = time::Instant::now();
+        let mut response = Box::pin(api.clone().routes().oneshot(request));
+        tokio::select! {
+            _ = &mut response => anyhow::bail!("opened before prefill"),
+            _ = time::sleep(Duration::from_secs(3)) => anyhow::bail!("no forward RPC"),
+            _ = async {
+                while !fs::read_to_string(&trace).unwrap_or_default().ends_with("forward 0 2 0\n") {
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+            } => (),
+        }
+        Ok((start, response))
+    };
+    let open = async || -> Result<_> {
+        let (start, response) = blocked().await?;
+        // Fast-forward Tokio only while the real subprocess is blocked.
+        time::pause();
+        let response = time::timeout(Duration::from_secs(6), response).await??;
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let mut events = response.into_body().into_data_stream();
+        let first = events.next().await.unwrap()?;
+        assert!(std::str::from_utf8(&first)?.contains(r#""role":"assistant""#));
+        let heartbeat = time::timeout(Duration::from_secs(16), events.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(&heartbeat[..], b":\n\n");
+        time::resume();
+        Ok(events)
+    };
+    let drained = async || -> Result<()> {
+        fs::remove_file(&pause)?;
+        drop(time::timeout(Duration::from_secs(3), api.lane.acquire()).await??);
+        assert!(fs::read_to_string(&trace)?.ends_with("forward 0 2 0\n"));
+        assert_eq!(fs::read(&pid)?, before);
+        Ok(())
+    };
+
+    // Disconnect on either side of the handshake with a pending RPC.
+    drop(blocked().await?);
+    drained().await?;
+    drop(open().await?);
+    drained().await?;
+
+    let events = open().await?;
+    fs::remove_file(&pause)?;
+    let bytes = time::timeout(
+        Duration::from_secs(3),
+        to_bytes(Body::from_stream(events), 65536),
+    )
+    .await??;
+    let rest = std::str::from_utf8(&bytes)?;
+    assert!(rest.contains(r#""content":"x""#));
+    assert!(rest.ends_with("data: [DONE]\n\n"));
+    assert_eq!(fs::read(&pid)?, before);
+    stop.send(true)?;
+    run.await?
+}
+
+#[tokio::test]
+async fn worker_streaming_usage_and_recovery() -> Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let (auth, api, stop, run) = mock_server(dir.path(), "x").await?;
     let chat = "/v1/chat/completions";
     let prompt = json!({"messages":[{"role":"user","content":"x"}],"logprobs":true});
     let (status, text) = post_body(&api, &auth, chat, prompt.clone()).await?;
