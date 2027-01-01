@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <vector>
@@ -39,8 +40,8 @@ using namespace std;
             exit(1);                                                                                         \
         }                                                                                                    \
     } while (0)
-void flashprefill(void *, void *, void *, void *, float *, int, int, bool, cudaStream_t, int);
-void flashdecode(void *, void *, void *, void *, float *, int, int, cudaStream_t);
+#include "trace.cuh"
+#include "native_attention.cuh"
 double now() {
     return chrono::duration<double>(chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -66,11 +67,12 @@ struct Source {
 vector<Source> files;
 int chunk = 8192, cap = 1048576, mode = 1;
 bool raw = false;
+bool rpc_mode = false;
 int tile = 1024;
 float control = 0;
 struct Media {
     int start;
-    vector<float> rows;
+    vector<uint16_t> rows; // Normalized BF16 feature bits.
 };
 vector<Media> media;
 struct Layer {
@@ -85,8 +87,8 @@ struct Rank {
     cudaStream_t s, link;
     cudaEvent_t done, ready;
     cublasHandle_t handle;
-    float *x, *partial, *peer[2], *p, *lse, *scores, *cpu;
-    B *wbuf, *a, *q, *hidden, *sk, *sv, *finalw;
+    float *partial, *peer[2], *p, *lse, *scores, *cpu;
+    B *x, *wbuf, *a, *q, *hidden, *sk, *sv, *finalw;
     int *bad;
     float *directions;
     unsigned short *staging;
@@ -181,10 +183,7 @@ struct Rank {
         BL(cublasCreate(&handle));
         BL(cublasSetStream(handle, s));
         BL(cublasSetMathMode(handle, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
-        float table[64];
-        for (int i = 0; i < 64; i++)
-            table[i] = float(1.0 / pow(500000., i / 64.));
-        CHECK(cudaMemcpyToSymbol(freq, table, sizeof(table)));
+        CHECK(cudaMemcpyToSymbol(freq, ROPE_FREQ_BITS, sizeof(ROPE_FREQ_BITS)));
         bad = alloc<int>(2);
         CHECK(cudaMemsetAsync(bad, 0, 2 * sizeof(int), s));
         wbuf = alloc<B>(size_t(V / 4) * H);
@@ -212,6 +211,7 @@ struct Rank {
             head[j] = load(1, false, j);
         REQ(cur == 626);
         weights = bytes - start;
+        a = alloc<B>(size_t(chunk) * F);
         if (draft_enabled)
             init_draft();
         CHECK(cudaFreeHost(staging));
@@ -221,19 +221,41 @@ struct Rank {
             L[i].v = alloc<B>(n * 128);
             kvbytes += size_t(n) * 512;
         }
-        x = alloc<float>(chunk * H);
-        partial = alloc<float>(chunk * H);
+        x = alloc<B>(size_t(chunk) * H);
+        // Alternate receive buffers. The other rank may reach the next
+        // projection while our residual kernel still reads the previous one.
         for (auto &b : peer)
             b = alloc<float>(chunk * H);
-        p = alloc<float>(chunk * 2 * F);
-        hidden = alloc<B>(chunk * H);
-        a = alloc<B>(chunk * F);
-        q = alloc<B>(chunk * A);
-        lse = alloc<float>(max(2200000, chunk * 16));
-        sk = alloc<B>((chunk + 2048) * 128);
-        sv = alloc<B>((chunk + 2048) * 128);
-        scores = alloc<float>(V * 128);
-        CHECK(cudaHostAlloc(&cpu, V * 128 * 4, cudaHostAllocPortable));
+
+        // QKV consumes hidden before the attention views below are written.
+        // Up consumes hidden before activation reuses the full F-wide buffer.
+        // In draft_branch only DW rows of hidden and a are live together.
+        static_assert(F >= H && (F - H) * 2048 >= DW * F);
+        static_assert((F - 2 * A - 256) * 128 >= 2048 * 256);
+        hidden = a + chunk * (F - H);
+        q = a + chunk * A;
+        sk = q + chunk * A;
+        sv = sk + (chunk + 2048) * 128;
+
+        // Only offline logit dumps need 128 rows. The draft selector appends
+        // 256 auxiliary scores per row after the DW-wide host score buffer.
+        const size_t max_rows = rpc_mode ? DW : 128;
+        // The projection consumes a after activation's last read of p.
+        // The link completion fence in step precedes every reuse of partial.
+        // Narrow heads need DW rows of V/4 values alongside the final logits.
+        static_assert(2 * F >= H && 2 * F >= G);
+        constexpr size_t head_scratch = DW * (V / 4);
+        p = alloc<float>(max(size_t(chunk) * 2 * F, head_scratch + max_rows * V));
+        partial = p;
+        // Target up and draft execution are disjoint. During a draft
+        // commit, [0, chunk*H) holds the FC partial, followed by the FP32
+        // draft state. Proposal projections and logits fit below it too.
+        static_assert(2 * H <= 2 * F && 2 * DK <= H && DW * 2 * F <= 2048 * H);
+        static_assert(head_scratch + DW * V <= 2048 * H);
+        if (draft_enabled)
+            d.x = p + size_t(chunk) * H;
+        scores = p + head_scratch;
+        CHECK(cudaHostAlloc(&cpu, (V * max_rows + DW * 256) * sizeof(float), cudaHostAllocPortable));
         sync();
         mem("loaded");
     }
@@ -339,46 +361,50 @@ struct Rank {
         bool local = i % 4 != 3;
         int past = local ? min(2047, pos) : pos;
         auto k = local ? sk : z.k, v = local ? sv : z.v;
+        TRACE_PREFILL(write(s, id, i, "pre", hidden, t, {H}));
         mat(z.qg, hidden, p, t);
+        TRACE_PREFILL(qkv_accumulators(s, id, i, p, t));
         if (local) {
             ring(z.k, k, pos, t, false);
             ring(z.v, v, pos, t, false);
         }
         preparekv<<<dim3(t, 17), 64, 0, s>>>(p, q, k + past * 128, v + past * 128, pos, local);
-        if (t > DW)
-            flashprefill(q, k, v, a, lse, t, past + t, local, s, mode);
-        else if (!local) {
-            for (int j = 0; j < t; j += 8)
-                flashdecode(q + j * A, k, v, a + j * A, lse, min(8, t - j), past + min(t, j + 8), s);
-        } else
-            for (int j = 0; j < t; j++) {
-                int skip = max(0, past + j + 1 - 2048);
-                flashdecode(q + j * A, k + skip * 128, v + skip * 128, a + j * A, lse, 1, past + j + 1 - skip,
-                            s);
-            }
+        TRACE_PREFILL(attention_inputs(s, id, i, q, k + past * 128, v + past * 128, t));
+        native_attention(handle, q, k, v, a, wbuf, t, past, local, s);
+        TRACE_PREFILL(long_context(s, id, i, pos, t, q, k, v, a));
         if (local) {
             ring(z.k, k, pos, t, true);
             ring(z.v, v, pos, t, true);
         }
+        TRACE_PREFILL(write(s, id, i, "context", a, t, {16, 128}));
         activation<false><<<t * A / 256, 256, 0, s>>>(p, a, t * A);
+        TRACE_PREFILL(write(s, id, i, "gated", a, t, {A}));
         mat(z.o, a, partial, t, 0, remote);
     }
     void mlp(int i, int t, float *remote) {
+        TRACE_PREFILL(write(s, id, i, "mlp_pre", hidden, t, {H}));
         mat(L[i].up, hidden, p, t);
+        TRACE_PREFILL(mlp_accumulators(s, id, i, p, t));
         activation<true><<<(t * F + 255) / 256, 256, 0, s>>>(p, a, t * F);
+        TRACE_PREFILL(write(s, id, i, "down_in", a, t, {F}));
         mat(L[i].down, a, partial, t, 0, remote);
     }
     void finish(int i, bool ff, int t) {
         auto &z = L[i];
         auto pre = ff ? (i < 51 ? L[i + 1].norm[0] : nullptr) : z.norm[2];
         bool apply = ff && i > 0 && control != 0;
+        TRACE_PREFILL(write(s, id, i, ff ? "acc_down" : "acc_o", partial, t, {H}));
         residual<<<t, 512, 0, s>>>(x, partial, peer[ff], z.norm[ff ? 3 : 1], apply ? nullptr : pre, hidden,
                                    bad);
+        TRACE_PREFILL(write(s, id, i, ff ? "ffn" : "attn", x, t, {H}));
         if (apply)
             project<<<t, 512, 0, s>>>(x, directions + (i - 1) * H, control, pre, hidden, bad);
+        if (ff)
+            TRACE_PREFILL(write(s, id, i, "out", x, t, {H}));
     }
     void last(int t, int n) {
         norm<false><<<n, 512, 0, s>>>(x + (t - n) * H, hidden, nullptr, finalw, bad);
+        TRACE_PREFILL(write(s, id, -1, "final", hidden, n, {H}));
         for (int i = 0; i < 4; i++) {
             if (n <= DW) {
                 mat(head[i], hidden, p, n);
@@ -387,13 +413,17 @@ struct Rank {
             } else
                 mat(head[i], hidden, scores + i * (V / 4), n, V);
         }
+        TRACE_PREFILL(write(s, id, -1, "acc_logits", scores, n, {V}));
         logits<<<(n * V + 255) / 256, 256, 0, s>>>(scores, n * V, bad);
+        TRACE_PREFILL(write(s, id, -1, "logits", scores, n, {V}));
         CHECK(cudaMemcpyAsync(cpu, scores, n * V * 4, cudaMemcpyDeviceToHost, s));
     }
 } g[2];
 #include "draft.cuh"
 vector<int> step(const int *ids, int pos, int t, int out, FILE *dump = nullptr) {
-    REQ(pos >= 0 && t <= chunk && pos + t <= cap && t > 0 && out <= 128 && out <= t);
+    REQ(pos >= 0 && t > 0 && t <= chunk && pos <= cap - t);
+    REQ(out >= 0 && out <= (rpc_mode ? DW : 128) && out <= t);
+    TRACE_PREFILL(long_prompt(ids, pos, t));
     for (int i = 0; i < t; i++) {
         REQ(ids[i] >= 0 && ids[i] < V * 2);
         memcpy(input + i * H, embed + size_t(ids[i]) * H, H * 2);
@@ -406,9 +436,12 @@ vector<int> step(const int *ids, int pos, int t, int out, FILE *dump = nullptr) 
             if (n <= 0)
                 continue;
             int at = (first - pos) * H;
-            r.h2d(r.x + at, m.rows.data() + (first - m.start) * H, size_t(n) * H * 4);
-            vision_input<<<n, 512, 0, r.s>>>(r.x + at, r.hidden + at, r.L[0].norm[0]);
+            r.h2d(r.x + at, m.rows.data() + (first - m.start) * H, size_t(n) * H * sizeof(B));
+            vision_input<<<n, 512, 0, r.s>>>(r.x + at, r.hidden + at, r.L[0].norm[0], r.bad);
         }
+        TRACE_PREFILL(write(r.s, r.id, -1, "embed", r.x, t, {H}));
+        if (control != 0)
+            TRACE_PREFILL(write(r.s, r.id, -1, "directions", r.directions, 51, {H}));
     }
     for (int i = 0; i < 52; i++)
         for (int ff = 0; ff < 2; ff++) {
@@ -453,6 +486,9 @@ vector<int> step(const int *ids, int pos, int t, int out, FILE *dump = nullptr) 
         CHECK(cudaGetLastError());
         REQ(r.errors() == 0);
     }
+    // The RPC sampler reads scores directly. Avoid a second full-vocabulary scan.
+    if (rpc_mode)
+        return {};
     vector<int> top;
     for (int j = 0; j < out; j++) {
         float best = -INFINITY;
@@ -533,10 +569,15 @@ vector<int> generate(vector<int> ids, int next, int count, bool spec, bool stop,
     }
     return output;
 }
-void transfer_window(vector<unsigned char> &state, bool save) {
+void transfer_window(vector<unsigned char> &state, bool save, int pos = RING) {
+    // Before a ring's first wrap its live prefix is contiguous. Never save
+    // stale rows belonging to a different request, or yet unwritten rows.
+    REQ(pos >= 0);
+    const size_t target_rows = min(pos, RING);
+    const size_t draft_rows = min(pos, 2048);
     size_t off = 0;
     if (save)
-        state.resize(size_t(RING) * 256 * 39 * 4 + (draft_enabled ? size_t(2048) * DK * 2 * 5 * 4 : 0));
+        state.resize(target_rows * 256 * 39 * 4 + (draft_enabled ? draft_rows * DK * 2 * 5 * 4 : 0));
     auto transfer = [&](B *b, size_t bytes) {
         REQ(off + bytes <= state.size());
         if (save)
@@ -550,12 +591,12 @@ void transfer_window(vector<unsigned char> &state, bool save) {
         for (int i = 0; i < 52; i++)
             if (i % 4 != 3)
                 for (auto b : {r.L[i].k, r.L[i].v}) {
-                    transfer(b, RING * 256);
+                    transfer(b, target_rows * 256);
                 }
         if (draft_enabled)
             for (auto &l : r.d.layer) {
-                transfer(l.k, 2048 * DK * 2);
-                transfer(l.v, 2048 * DK * 2);
+                transfer(l.k, draft_rows * DK * 2);
+                transfer(l.v, draft_rows * DK * 2);
             }
     }
 
@@ -579,6 +620,8 @@ void job(string path, int count, int spec, int stop, string dump) {
         out = fopen(dump.c_str(), "wb");
         REQ(out && n <= 128);
     }
+    int logits_rows = 1;
+    TRACE_PREFILL(begin(ids, count, spec, control, raw, mode, chunk, logits_rows, media));
     vector<unsigned char> state;
     auto snapshot = [&](bool save) { transfer_window(state, save); };
     double start = now();
@@ -600,7 +643,7 @@ void job(string path, int count, int spec, int stop, string dump) {
             ids.resize(n);
         }
         record_features = draft_enabled && spec && count > 1 && pos + t > n - 2048;
-        auto top = step(ids.data() + pos, pos, t, out ? t : (pos + t == n), out);
+        auto top = step(ids.data() + pos, pos, t, out ? t : (pos + t == n ? logits_rows : 0), out);
         if (record_features)
             commit_taps(pos, t);
         record_features = false;
@@ -618,6 +661,7 @@ void job(string path, int count, int spec, int stop, string dump) {
                 r.mem("run");
             }
     }
+    TRACE_PREFILL(commit(media));
     if (out)
         fclose(out);
     if (count > 0) {
@@ -653,6 +697,12 @@ void job(string path, int count, int spec, int stop, string dump) {
     cout << "done" << endl;
 }
 int main(int argc, char **argv) {
+    // Different cuBLASLt versions can place the bias on opposite sides of
+    // the BF16 cast for short vision rows. Refuse silent version drift.
+    if (cublasLtGetVersion() != 130403) {
+        fprintf(stderr, "Expected cuBLASLt 13.4.3.11; run scripts/prepare_blas.sh and check LD_LIBRARY_PATH.\n");
+        return 1;
+    }
     if (argc > 1)
         cap = atoi(argv[1]);
     if (argc > 2)
@@ -674,6 +724,7 @@ int main(int argc, char **argv) {
         files.push_back(f);
     REQ(files.size() == 627);
     draft_enabled = argc > 5 && atoi(argv[5]);
+    rpc_mode = argc > 6 && string(argv[6]) == "rpc";
     if (draft_enabled) {
         ifstream d("draft.idx");
         while (d >> f.path >> f.offset >> f.n >> f.k)
@@ -699,7 +750,7 @@ int main(int argc, char **argv) {
     g[0].init(0);
     other.join();
     fprintf(stderr, "ready seconds=%.4f raw=%d cap=%d chunk=%d p2p=1\n", now() - t, raw, cap, chunk);
-    if (argc > 6 && string(argv[6]) == "rpc") {
+    if (rpc_mode) {
         REQ(draft_enabled && chunk >= 4096);
         return worker();
     }

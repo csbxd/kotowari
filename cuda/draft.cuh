@@ -26,7 +26,7 @@ void commit_taps(int pos, int t) {
     draft_sum(
         0, t, [&](Rank &r) { r.mat(r.d.fc, r.d.feature, r.partial, t); },
         [&](Rank &r) {
-            sum_partials<<<t * H / 256, 256, 0, r.s>>>(r.x, r.partial, r.peer[0]);
+            sum_partials<<<t * H / 256, 256, 0, r.s>>>(r.d.x, r.partial, r.peer[0]);
             r.draft_commit_local(pos, t);
         });
     for (auto &r : g) {
@@ -44,7 +44,7 @@ vector<int> propose(int anchor, int pos, int limit) {
     for (auto &r : g) {
         r.use();
         r.h2d(r.hidden, input, t * H * 2);
-        convert_input<<<t * H / 256, 256, 0, r.s>>>(r.hidden, r.x);
+        convert_input<<<t * H / 256, 256, 0, r.s>>>(r.hidden, r.d.x);
     }
     for (int i = 0; i < 5; i++)
         for (int ff = 0; ff < 2; ff++) {
@@ -52,7 +52,7 @@ vector<int> propose(int anchor, int pos, int limit) {
                 ff, t, [&](Rank &r) { r.draft_branch(pos, t, i, ff); },
                 [&](Rank &r) {
                     conv_side<<<t * H / 256, 256, 0, r.s>>>(nullptr, nullptr, r.d.layer[i].base[ff],
-                                                            r.d.coeff, r.partial, r.peer[ff], r.x);
+                                                            r.d.coeff, r.partial, r.peer[ff], r.d.x);
                 });
         }
     for (auto &r : g) {

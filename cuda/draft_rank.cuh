@@ -43,14 +43,20 @@ void init_draft() {
         l.v = alloc<B>(2048 * DK);
     }
     d.feature = alloc<B>(2048 * DH);
-    d.key = alloc<B>((2048 + DW) * DK);
-    d.value = alloc<B>((2048 + DW) * DK);
-    d.coeff = alloc<float>(DC * DW);
+    // Proposal scratch is live only in draft_branch and its following
+    // conv_side. Keep it between the DW-row activation and q/hidden.
+    constexpr int kv = (2048 + DW) * DK;
+    constexpr int end = DW * F + 2 * kv + 2 * (DC * DW + 128 * 16);
+    static_assert(end <= 2048 * A && end <= 2048 * (F - H));
+    d.key = a + DW * F;
+    d.value = d.key + kv;
+    d.coeff = reinterpret_cast<float *>(d.value + kv);
+    lse = d.coeff + DC * DW; // flashdraft, 16 heads by 128 padded query rows
     fprintf(stderr, "draft rank=%d weights=%zu kv=%d scratch=%zu\n", id, draftbytes, 2048 * DK * 4 * 5,
             bytes - prev - draftbytes - 2048 * DK * 4 * 5);
 }
 void draft_commit_local(int pos, int t) {
-    norm<false><<<t, 512, 0, s>>>(x, hidden, nullptr, d.ctxnorm, bad);
+    norm<false><<<t, 512, 0, s>>>(d.x, hidden, nullptr, d.ctxnorm, bad);
     for (auto &l : d.layer) {
         mat(l.kv, hidden, p, t);
         draft_rope<<<dim3(t, 4), 64, 0, s>>>(p, l.kn, l.k, l.v, pos, true);
@@ -58,7 +64,7 @@ void draft_commit_local(int pos, int t) {
 }
 void draft_branch(int pos, int t, int layer, int ff) {
     auto &l = d.layer[layer];
-    norm<false><<<t, 512, 0, s>>>(x, hidden, nullptr, l.gain[ff], bad);
+    norm<false><<<t, 512, 0, s>>>(d.x, hidden, nullptr, l.gain[ff], bad);
     mat(l.conv[ff], hidden, d.coeff, t);
     conv_side<<<t * H / 256, 256, 0, s>>>(hidden, a, l.base[ff], d.coeff, nullptr, nullptr, nullptr);
     if (ff) {
@@ -83,7 +89,7 @@ void draft_branch(int pos, int t, int layer, int ff) {
     }
 }
 void draft_scores(int count) {
-    norm<false><<<count, 512, 0, s>>>(x + H, hidden, nullptr, d.norm, bad);
+    norm<false><<<count, 512, 0, s>>>(d.x + H, hidden, nullptr, d.norm, bad);
     for (int i = 0; i < 4; i++) {
         mat(head[i], hidden, p, count);
         CHECK(cudaMemcpy2DAsync(scores + i * (V / 4), V * 4, p, V, V, count, cudaMemcpyDeviceToDevice, s));

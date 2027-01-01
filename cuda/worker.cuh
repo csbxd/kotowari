@@ -1,4 +1,4 @@
-// Private, synchronous stdin/stdout RPC. Only the Python slot owner issues commands.
+// Private, synchronous stdin/stdout RPC. Only the Rust slot owner issues commands.
 // A request can end between any two commands, including midway through prefill.
 #include <random>
 #include <iomanip>
@@ -10,6 +10,7 @@ struct Candidate {
 struct Sampler {
     double temp, top_p, min_p, presence, frequency;
     int k, nprobs;
+    int sampled_rows = 0;
     mt19937_64 rng;
     vector<int> counts;
     vector<Candidate> items;
@@ -99,6 +100,7 @@ struct Sampler {
         }
         if (!nprobs)
             reply << ' ' << id;
+        sampled_rows = row + 1;
         counts[id]++;
         return id;
     }
@@ -108,17 +110,17 @@ struct Checkpoint {
     vector<float> logits;
     float scale;
     int variant;
-    void save(int v) {
-        transfer_window(window, true);
+    void save(int v, int pos) {
+        transfer_window(window, true, pos);
         logits.resize(2 * V);
         for (auto &r : g)
             memcpy(logits.data() + r.id * V, r.cpu, V * 4);
         scale = control;
         variant = v;
     }
-    void restore(int v) {
+    void restore(int v, int pos) {
         REQ(scale == control && v == variant);
-        transfer_window(window, false);
+        transfer_window(window, false, pos);
         for (auto &r : g)
             memcpy(r.cpu, logits.data() + r.id * V, V * 4);
     }
@@ -127,19 +129,30 @@ int worker() {
     vision::load();
     unordered_map<int, Checkpoint> cache;
     Sampler sampler;
-    int variant = 0;
+    int variant = 0, forwarded = 0;
     cout << "ready" << endl;
     string cmd;
     while (cin >> cmd) {
         ostringstream reply;
         if (cmd == "begin") {
             media.clear();
+            forwarded = 0;
             REQ(cin >> variant >> control);
+            REQ((variant == 0 && control == 0) ||
+                (variant == 1 && isfinite(control) && control >= 0 && control <= 2));
             sampler.begin();
         } else if (cmd == "vision") {
-            int offset, h, w;
-            REQ(cin >> offset >> h >> w && cin.get() == '\n');
-            media.push_back({offset, vision::encode(h, w)});
+            int offset, h, w, packed = 0;
+            REQ(cin >> offset >> h >> w);
+            if (cin.peek() == ' ')
+                REQ(cin >> packed);
+            REQ(cin.get() == '\n');
+            // Images can be supplied lazily at the first chunk that uses
+            // them. Release only fully consumed rows, including after a hit.
+            media.erase(remove_if(media.begin(), media.end(), [&](const Media &m) {
+                return m.start + int(m.rows.size() / H) <= forwarded;
+            }), media.end());
+            media.push_back({offset, vision::encode(h, w, packed)});
         } else if (cmd == "forward") {
             int pos, t, out;
             REQ(cin >> pos >> t >> out && cin.get() == '\n' && t > 0 && t <= chunk);
@@ -148,14 +161,16 @@ int worker() {
             record_features = true;
             step(ids.data(), pos, t, out);
             commit_taps(pos, t);
+            forwarded = pos + t;
         } else if (cmd == "save" || cmd == "restore" || cmd == "drop") {
             int pos;
-            REQ(cin >> pos);
+            REQ(cin >> pos && pos > 0 && pos <= cap);
             if (cmd == "save")
-                cache[pos].save(variant);
-            else if (cmd == "restore")
-                cache.at(pos).restore(variant);
-            else
+                cache[pos].save(variant, pos);
+            else if (cmd == "restore") {
+                cache.at(pos).restore(variant, pos);
+                forwarded = pos;
+            } else
                 cache.erase(pos);
         } else if (cmd == "first") {
             sampler.sample(0, reply);
@@ -176,12 +191,46 @@ int worker() {
             }
             // The last sampled id is the next anchor. No rejected row enters draft KV.
             commit_taps(pos, commit);
+        } else if (cmd == "best") {
+            // Constrained tool headers rarely need more than a few branches.
+            // Keep the complete vocabulary on this side of the pipe.
+            int n, best = -1;
+            float score = -INFINITY;
+            REQ(cin >> n && n > 0 && n <= 2 * V);
+            for (int i = 0; i < n; ++i) {
+                int id;
+                REQ(cin >> id && id >= 0 && id < 2 * V);
+                float value = g[id / V].cpu[id % V];
+                if (value > score || (value == score && id < best)) {
+                    best = id;
+                    score = value;
+                }
+            }
+            REQ(best >= 0);
+            reply << ' ' << best;
         } else if (cmd == "scores") {
             for (auto &r : g)
                 cout.write((char *)r.cpu, V * 4);
+        } else if (cmd == "sampled_scores") {
+            // Only the immediately preceding first/next, never a rejected suffix.
+            // commit_taps leaves the target's host score buffers untouched.
+            int rows;
+            REQ(cin >> rows && rows > 0 && rows <= DW && rows == sampler.sampled_rows);
+            for (int j = 0; j < rows; ++j)
+                for (auto &r : g)
+                    cout.write((char *)(r.cpu + j * V), V * 4);
         } else if (cmd == "features") {
-            auto &x = media.back().rows;
-            cout.write((char *)x.data(), x.size() * 4);
+            // The diagnostic RPC still returns FP32. Widen exactly, one
+            // row at a time, without keeping a second full image on host.
+            REQ(!media.empty());
+            const auto &x = media.back().rows;
+            REQ(x.size() % H == 0);
+            vector<uint32_t> row(H);
+            for (size_t at = 0; at < x.size(); at += H) {
+                for (int j = 0; j < H; ++j)
+                    row[j] = uint32_t(x[at + j]) << 16;
+                cout.write(reinterpret_cast<const char *>(row.data()), row.size() * sizeof(uint32_t));
+            }
         } else if (cmd == "memory") {
             for (auto &r : g) {
                 size_t fr, total;
@@ -191,6 +240,8 @@ int worker() {
             }
         } else
             REQ(false);
+        if (cmd != "first" && cmd != "next")
+            sampler.sampled_rows = 0;
         cout << "ok" << reply.str() << endl;
     }
     return 0;

@@ -11,16 +11,16 @@ struct DraftLayer {
 struct Draft {
     Matrix fc, selector;
     B *ctxnorm, *norm, *feature, *key, *value;
-    float *coeff;
+    float *coeff, *x;
     DraftLayer layer[5];
 };
 void flashdraft(void *, void *, void *, void *, float *, int, int, cudaStream_t);
 
-__global__ void tap_feature(const float *x, B *dst, int rank, int tap) {
+__global__ void tap_feature(const B *x, B *dst, int rank, int tap) {
     int lane = threadIdx.x, offset = tap * H - rank * DH;
     for (int j = lane; j < H; j += blockDim.x) {
         if (unsigned(offset + j) < DH)
-            dst[blockIdx.x * DH + offset + j] = B(x[blockIdx.x * H + j]);
+            dst[blockIdx.x * DH + offset + j] = x[blockIdx.x * H + j];
     }
 }
 __global__ void convert_input(B *rows, float *x) {
