@@ -72,6 +72,7 @@ if (( n > 128 * 4 )); then
     native+=(--tail "$KOTOWARI_TRACE_TAIL")
 fi
 if [[ ${SP:-0} == 1 ]]; then
+    "$py" -m checks.directions > "$out/directions.json"
     native+=(--sp)
     echo 'SP 1 0 0 -' > "$out/job"
 else

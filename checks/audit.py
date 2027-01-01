@@ -54,6 +54,18 @@ def native(folder):
     )
     require(report["same_inputs"]["unexplained"] == 0, "Unexplained same-input differences")
     source = read(baseline)
+    if source["sp"]:
+        from .directions import LAYERS, SOURCE, WIDTH
+
+        directions = read(folder / "directions.json")
+        require(
+            directions["source_sha256"] == SOURCE
+            and directions["sha256_directions"] == source["sha256_directions"]
+            and directions["layers"] == LAYERS
+            and directions["elements"] == LAYERS * WIDTH
+            and directions["different"] == 0,
+            "SP reference does not match the independently normalized GGUF",
+        )
     if "sha256_video" in source:
         clip = read(folder / "video.json")
         require(

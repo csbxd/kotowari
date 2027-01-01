@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 umask 077
 mkdir -p validation tests
 target/release/kotowari verify > validation/checkpoint.json
+target/release/kotowari prepare
 sha256sum build/kotowari target/release/kotowari > validation/binary.sha256
 make -j2 build/codec_test build/native_attention_test
 ./build/codec_test model.idx draft.idx > validation/codec.log
