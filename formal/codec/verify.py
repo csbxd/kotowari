@@ -160,6 +160,50 @@ def layout(src):
     )
 
 
+def streaming(src, *, allow_alias=False):
+    # Model any one byte write between the verifying and streaming reads.
+    # Induct over such writes while the matrix allocation stays read-only.
+    count, group, lane, store = z.Ints("groups group lane store")
+    extent = (count * 386 + 15) / 16 * 16 + src.capacity * 16
+    memory = z.Array("verified", z.IntSort(), z.BitVecSort(8))
+    later = z.Store(memory, store, z.BitVec("stored_byte", 8))
+    domain = [count > 0, count <= MAX_BLOCKS, group >= 0, group < count, lane >= 0, lane < 32]
+    if not allow_alias:
+        domain.append(z.Or(store < 0, store >= extent))
+
+    def load(buf, addr, width):
+        return z.Concat(*(buf[addr + j] for j in reversed(range(width))))
+
+    base = group * src.body_stride
+    for width, pointer, shift, plane in (
+        (8, base + lane * 8, src.low_shift, 0),
+        (4, base + src.code_offset + lane * 4, src.code_shift, 256),
+    ):
+        expected = group * 384 + plane + lane * width
+        hinted = pointer + shift * width
+        prove(
+            f"ordinary unpack and streaming mv read the encoded {width}-byte word",
+            z.And(
+                expected == pointer,
+                hinted == pointer,
+                hinted % width == 0,
+                0 <= hinted,
+                hinted + width <= count * 384,
+                load(memory, pointer, width) == load(later, hinted, width),
+            ),
+            *domain,
+        )
+    # Include headers and the spill table, which use ordinary reads in both paths.
+    address = z.Int("encoded_byte")
+    prove(
+        "other buffers cannot modify a live encoded byte",
+        later[address] == memory[address],
+        *domain,
+        address >= 0,
+        address < extent,
+    )
+
+
 def maximum():
     u = z.ZeroExt(16, z.BitVec("u", 16))
     high = z.LShR(u, 8) & 127
@@ -517,6 +561,10 @@ def mutations(codec, engine, ops):
         ("((v & 255) + 1)", "((v & 255) + 0)", tags),
         ("unsigned bias = 8u", "unsigned bias = 7u", subtract),
         ("(t >> 6) & 511", "(t >> 6) & 255", tags),
+        ("size_t(b) * 384;\n    auto *lo", "size_t(b) * 380;\n    auto *lo", streaming),
+        ("unsigned *>(d + 256) + i", "unsigned *>(d + 252) + i", streaming),
+        ("__ldcs(lo)", "__ldcs(lo + 1)", streaming),
+        ("__ldcs(hi)", "__ldcs(hi + 1)", streaming),
     )
     for old, new, check in cases:
         changed = bind(codec.replace(old, new, 1), engine, ops)
@@ -525,7 +573,13 @@ def mutations(codec, engine, ops):
         except Counterexample:
             continue
         raise RuntimeError(f"Missing counterexample for {new}")
-    for changed_codec, changed_engine in (
+    try:
+        streaming(bind(codec, engine, ops), allow_alias=True)
+    except Counterexample:
+        pass
+    else:
+        raise RuntimeError("A concurrent write to the matrix must invalidate the guarantee")
+    guards = (
         (codec.replace("blocks * 386", "blocks * 385", 1), engine),
         (
             codec,
@@ -533,12 +587,18 @@ def mutations(codec, engine, ops):
                 "cudaMemsetAsync(bad, 0, 2 * sizeof(int)", "cudaMemsetAsync(bad, 0, sizeof(int)", 1
             ),
         ),
-    ):
+        (codec.replace("Streaming = false", "Streaming = true", 1), engine),
+        (codec.replace("Pack ? expand<true>", "Pack ? expand<false>", 1), engine),
+        (codec.replace("item(v, j)", "item(v, j ^ 1)", 1), engine),
+        (codec, engine.replace("if (!ld && t <= DW)", "w.data[0] = 0; if (!ld && t <= DW)", 1)),
+    )
+    for changed_codec, changed_engine in guards:
         try:
             bind(changed_codec, changed_engine, ops)
         except ValueError:
             continue
-        raise RuntimeError("Unreviewed layout/reset mutation went undetected")
+        raise RuntimeError("Unreviewed source mutation went undetected")
+    return len(cases) + 1, len(guards)
 
 
 def host_test():
@@ -556,6 +616,7 @@ def main():
     files = read_source()
     src = bind(*files)
     layout(src)
+    streaming(src)
     maximum()
     ranks(src)
     padding(src)
@@ -567,10 +628,10 @@ def main():
     permutation(src)
     roundtrip(src)
     fallback(src)
-    mutations(*files)
+    counterexamples, guards = mutations(*files)
     print(
         f"PASS codec (Z3 {z.get_version_string()}): BF16 bit identity, layout, exceptions, "
-        "fallback, 13 mutation counterexamples and 2 source guards",
+        f"fallback, streaming loads, {counterexamples} counterexamples and {guards} source guards",
         flush=True,
     )
     if args.cpu:

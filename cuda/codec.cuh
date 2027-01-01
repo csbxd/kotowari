@@ -99,10 +99,13 @@ __device__ __forceinline__ void patch_spill(uint4 t, unsigned i, unsigned &a, un
         }
     }
 }
+template <bool Streaming = false>
 __device__ __forceinline__ uint4 expand(const unsigned char *src, int blocks, int b, unsigned i) {
     auto d = src + size_t(b) * 384;
-    uint2 l = reinterpret_cast<const uint2 *>(d)[i];
-    unsigned c = reinterpret_cast<const unsigned *>(d + 256)[i];
+    auto *lo = reinterpret_cast<const uint2 *>(d) + i;
+    auto *hi = reinterpret_cast<const unsigned *>(d + 256) + i;
+    uint2 l = Streaming ? __ldcs(lo) : *lo;
+    unsigned c = Streaming ? __ldcs(hi) : *hi;
     unsigned t = reinterpret_cast<const unsigned short *>(src + size_t(blocks) * 384)[b];
     unsigned base = (t & 63) * 0x01010101u;
     unsigned a = ((c & 0x07070707u) + base) | ((c << 4) & 0x80808080u);
@@ -162,7 +165,7 @@ __global__ void __launch_bounds__(128, Pack ? 6 : 1) mv(Matrix w, const uint4 *x
 #pragma unroll 2
     for (int z = 0; z < cols; z++) {
         int b = row * cols + z;
-        uint4 a = Pack ? expand(w.data, w.n * cols, b, lane) : ((const uint4 *)w.data)[b * 32 + lane];
+        uint4 a = Pack ? expand<true>(w.data, w.n * cols, b, lane) : ((const uint4 *)w.data)[b * 32 + lane];
 #pragma unroll
         for (int t = 0; t < T; t++) {
             uint4 v = x[(t * cols + z) * 32 + lane];

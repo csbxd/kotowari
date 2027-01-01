@@ -94,10 +94,19 @@ def engine_bindings(engine, attention, codec):
     )
     ordered(
         codec,
+        "template <bool Streaming = false>",
+        "uint4 expand(const unsigned char *src, int blocks, int b, unsigned i)",
+        "auto d = src + size_t(b) * 384;",
+        "auto *lo = reinterpret_cast<const uint2 *>(d) + i;",
+        "auto *hi = reinterpret_cast<const unsigned *>(d + 256) + i;",
+        "uint2 l = Streaming ? __ldcs(lo) : *lo;",
+        "unsigned c = Streaming ? __ldcs(hi) : *hi;",
+        "uint4 v = expand(src, blocks, tid / 32, tid % 32);",
         "float sum[T][2] = {};",
         "int cols = w.k / 256;",
         "for (int z=0; z<cols; z++)",
         "int b = row * cols + z;",
+        "uint4 a = Pack ? expand<true>(w.data, w.n * cols, b, lane) : ((const uint4 *)w.data)[b * 32 + lane];",
         "for (int t=0; t<T; t++)",
         "uint4 v = x[(t * cols + z) * 32 + lane];",
         "for (int j=0; j<8; j++)",
@@ -313,7 +322,8 @@ def main():
     with TemporaryDirectory() as tmp:
         actual = compile_trace(Path(tmp), *sources)
         check_terms(reference, actual)
-        print("COVER mv operand pairs for 3 widths x 16 row counts x raw/packed weights")
+        print("COVER ordered mv FMA chains for 3 widths x 16 row counts x raw/streaming packed weights")
+        print("COVER long dispatch, 2 x 64 QK channels and packed/padded Q/K/P/V vector layouts")
         print("COVER 256 stripe schedules and both sides of the 64/65 PV switch")
         print("COVER 32 KiB packed Q/K/V stores and ldmatrix loads, both prefetch directions")
         if args.mutations:

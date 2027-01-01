@@ -59,9 +59,48 @@ float __uint_as_float(unsigned u) {
     std::memcpy(&f, &u, 4);
     return f;
 }
-float __shfl_xor_sync(unsigned, float, int) {
-    std::abort();
-} // mv is outside this check
+// Only expand<true> may issue these loads. Validate both typed addresses
+// independently before returning the bytes of the modeled read-only buffer.
+const unsigned char *body;
+int reads;
+template <typename T> T __ldcs(const T *p) {
+    int width = reads % 2 ? 4 : 8;
+    int offset = reads / 2 * 384 + (reads % 2 ? 256 : 0) + threadIdx.x % 32 * width;
+    require(body && sizeof(T) == size_t(width) && p == static_cast<const void *>(body + offset));
+    ++reads;
+    T value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+// One warp lane's complete ordered list of (weight, activation, previous
+// partial). Test the value entering each shuffle tree. formal/fp checks the
+// actual inter-lane reduction, so this local interpreter supplies zero peers.
+constexpr int columns = 11;
+float operands[columns * 16 * 8][3], partials[16];
+int operations, shuffles;
+float trace_fma(float a, float x, float sum) {
+    require(operations < columns * 16 * 8);
+    float tuple[] = {a, x, sum};
+    if (body)
+        require(!std::memcmp(operands[operations], tuple, sizeof(tuple)));
+    else
+        std::memcpy(operands[operations], tuple, sizeof(tuple));
+    ++operations;
+    return std::fma(a, x, sum);
+}
+float __shfl_xor_sync(unsigned mask, float x, int delta) {
+    require(mask == ~0u && shuffles < 16 * 5 && delta == (16 >> (shuffles % 5)));
+    if (delta == 16) {
+        auto &v = partials[shuffles / 5];
+        if (body)
+            require(!std::memcmp(&v, &x, sizeof(x)));
+        else
+            v = x;
+    }
+    ++shuffles;
+    return 0.f;
+}
 
 unsigned maximum, expected_local, expected_n, count, first_entry, masks[8];
 int step;
@@ -91,7 +130,9 @@ unsigned __ballot_sync(unsigned mask, bool flag) {
     return m;
 }
 
+#define fmaf trace_fma
 #include "../../cuda/codec.cuh"
+#undef fmaf
 
 constexpr int groups = 517; // includes a partial final CTA and room for a full spill table
 constexpr int spill_start = (386 * groups + 15) / 16 * 16;
@@ -166,6 +207,11 @@ void run(int b, int cursor = 0) {
         unpack<false>(packed, groups, decoded, nullptr);
         uint4 v = decoded[b * 32 + i];
         require(!err[0] && !std::memcmp(&v, w + i * 8, 16));
+        body = packed + b * 384;
+        reads = 0;
+        uint4 streamed = expand<true>(packed, groups, b, i);
+        require(reads == 2 && !std::memcmp(&v, &streamed, 16));
+        body = nullptr;
         require(err[1] == (b == 0 ? 0 : cursor + int(spill)));
         for (int j = 0; j < 8; ++j) {
             float f = item(v, j);
@@ -184,6 +230,49 @@ void run(int b, int cursor = 0) {
         require(err[0] == 1);
         word ^= 1u << (bit % 16);
     }
+}
+
+template <int T> void compare_mv(const uint4 *x) {
+    constexpr int n = groups / columns, k = columns * 256;
+    static_assert(n * columns == groups);
+    float y[T * n];
+    for (int row : {0, n / 2, n - 1}) {
+        blockIdx.x = row / 4;
+        for (int lane = 0; lane < 32; ++lane) {
+            threadIdx.x = (row % 4) * 32 + lane;
+            reads = operations = shuffles = 0;
+            mv<T, false>({reinterpret_cast<unsigned char *>(raw), n, k, false}, x, y);
+            require(!reads && operations == columns * T * 8 && shuffles == 5 * T);
+            body = packed + row * columns * 384;
+            operations = shuffles = 0;
+            mv<T, true>({packed, n, k, true}, x, y);
+            require(reads == 2 * columns && operations == columns * T * 8 && shuffles == 5 * T);
+            body = nullptr;
+        }
+    }
+    if constexpr (T > 1)
+        compare_mv<T - 1>(x);
+}
+
+void narrow() {
+    // Build one full matrix mixing ordinary, inline and spilled blocks.
+    for (int b = 0; b < groups; ++b) {
+        auto w = raw + b * 256;
+        for (int p = 0; p < 256; ++p)
+            w[p] = (0x3b00 + ((73 * p + 19 * b) & 1023)) | ((p & 1) << 15);
+        w[255] = 0x3e01;
+        if (b % 3)
+            w[0] = 0xb601;
+        if (b % 3 == 2)
+            w[1] = 0;
+        run(b, b / 3);
+    }
+    alignas(16) unsigned short x[16 * columns * 256];
+    for (unsigned i = 0; i < 16 * columns * 256; ++i)
+        x[i] = (0x3900u + ((i * 1177 + i / 256) & 2047)) | ((i & 2) << 14);
+    compare_mv<16>(reinterpret_cast<const uint4 *>(x));
+    std::puts(
+        "PASS host streaming: typed load addresses, ordered FMA inputs and warp partials, widths 1..16");
 }
 
 int main() {
@@ -229,5 +318,6 @@ int main() {
             if (gap == 9)
                 run(0, 511);
         }
+    narrow();
     std::puts("PASS host codec: 65536 patterns per position and 5632 exception cases");
 }

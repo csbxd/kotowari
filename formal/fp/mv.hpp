@@ -8,7 +8,8 @@ struct Matrix {
     const uint4 *data;
     int n, k;
 };
-uint4 expand(const uint4 *data, int count, int block, int lane) {
+template <bool Streaming> uint4 expand(const uint4 *data, int count, int block, int lane) {
+    static_assert(Streaming, "review the packed mv load policy");
     if (block < 0 || block >= count || lane < 0 || lane >= 32)
         throw std::runtime_error("invalid packed matrix access");
     return data[block * 32 + lane];
@@ -40,15 +41,23 @@ Dot operator+(Dot a, Dot b) {
     return {a.first, b.first};
 }
 Dot warpsum(Dot partial) {
-    for (int i : {partial.first, partial.second})
-        while (i != -1) {
-            auto term = arena.at(i);
-            int col = term.weight - weight_base - width; // row one
-            if (col < 0 || col >= width || term.input != token * width + col || visited.at(term.input))
-                throw std::runtime_error("mv contribution is wrong or repeated");
-            visited[term.input] = true;
-            i = term.previous;
-        }
+    // Follow both FMA chains backwards. Also pin their order for the
+    // streaming-load optimization, beyond multiset equivalence.
+    for (int parity = 0; parity < 2; ++parity) {
+        int i = parity ? partial.second : partial.first;
+        for (int base = width - 256; base >= 0; base -= 256)
+            for (int j = 6 + parity; j >= 0; j -= 2) {
+                auto term = arena.at(i);
+                int col = base + threadIdx.x % 32 * 8 + j;
+                if (term.weight != weight_base + width + col || term.input != token * width + col ||
+                    visited.at(term.input))
+                    throw std::runtime_error("mv FMA operands or order changed");
+                visited[term.input] = true;
+                i = term.previous;
+            }
+        if (i != -1)
+            throw std::runtime_error("unexpected mv FMA prefix");
+    }
     return {-1, -1, token++};
 }
 #define float Dot

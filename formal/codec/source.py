@@ -23,6 +23,10 @@ class Codec:
     index_mask: int
     reset: int
     selectors: tuple[int, ...]
+    body_stride: int
+    code_offset: int
+    low_shift: int
+    code_shift: int
 
 
 def span(src, start, stop):
@@ -51,6 +55,15 @@ def bind(codec, engine, ops):
         body = re.sub(pattern, "@", body)
         return values[0] if count == 1 else values
 
+    def load_shift(pointer):
+        # A pointer displacement counts typed elements, not bytes. Accept
+        # explicit offsets so that Z3, not the digest, checks shifted loads.
+        nonlocal body
+        pattern = rf"__ldcs\({pointer}(?: \+ ([0-9]+))?\)"
+        (offset,) = re.findall(pattern, body)
+        body = re.sub(pattern, f"__ldcs({pointer}@)", body)
+        return int(offset or 0)
+
     src = Codec(
         sign_shift=read("cd |= (u >> ", ")", 5),
         prefix_sub=read("__popc(mask & ((1u << i) - ", "))"),
@@ -65,29 +78,32 @@ def bind(codec, engine, ops):
         index_mask=read("ext[(t >> 6) & ", "]"),
         reset=read("err[1] = ", ";"),
         selectors=read(", a, ", ")", count=2) + read(", h, ", ")", count=2),
+        body_stride=read("auto d = src + size_t(b) * ", ";"),
+        code_offset=read("reinterpret_cast<const unsigned *>(d + ", ") + i;"),
+        low_shift=load_shift("lo"),
+        code_shift=load_shift("hi"),
     )
     reviewed(
         "matrix, encode, expand, unpack and item",
         body,
-        "5782964479ac3a3543cb41e051101b0c99fe88cf40566160189d99251d839653",
+        "0a1f14aae896dfe39e52801c8ffa73e1606f8ace7e5840144878457a752a4624",
     )
     reviewed(
-        "mv input",
-        span(codec, "int row = blockIdx.x * 4", "\n#pragma unroll\n"),
-        "7bef9ad57e95eadc1ffca5235a5daed67f6cfcedcd610be910038d0c7367c787",
+        "packed streaming dispatch, raw input, FMA order and warp reduction",
+        codec[codec.index("__device__ __forceinline__ float warpsum(") :],
+        "6425be6aad608ca98077da58d6708c8a055bc09b6ee3ac835393d473a27bd6f9",
     )
     loader = (
         span(engine, "void sync() {", "B *gain()")
         + span(engine, "Matrix load(", '#include "draft_rank.cuh"')
         + span(engine, "bad = alloc<int>(2);", "CHECK(cudaHostAlloc(&staging")
-        + span(engine, "template <int T> void narrow(", "void mat(Matrix w,")
-        + span(engine, "auto wt = (B *)w.data;", "float one = 1.f")
+        + span(engine, "template <int T> void narrow(", "float one = 1.f")
         + span(ops, "constexpr int H =", "\n")
     )
     reviewed(
         "loader, counter, dimension bounds and packed/raw dispatch",
         loader,
-        "3b145e8f50a39e4a9b6522f1dd85ea67c98585b35f61527a1d328b4a41041c87",
+        "98c7665e49ea35e1b4c562479c605d2804dffc58bd42aaeae9f8d5747eafb883",
     )
     return src
 
