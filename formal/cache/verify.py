@@ -1,0 +1,1141 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["z3-solver==4.15.4.0"]
+# ///
+"""Pointwise refinement of KV storage and masks to an unbounded logical cache."""
+
+import z3 as z
+from cache_source import (
+    CAP,
+    CHUNK,
+    DC,
+    DIM,
+    DK,
+    DW,
+    HEADS,
+    HISTORY,
+    HOST_FULL,
+    LANES,
+    LONG,
+    MEDIA_KIND,
+    NORM_CELLS,
+    PACKED_BEFORE_SKIP,
+    PACKED_GROUPS,
+    PREFILL_MIN,
+    PREFILL_START,
+    PREFILL_WIDE_MIN,
+    PREFILL_WIDE_START,
+    RING,
+    SCORES,
+    STAT_ROWS,
+    STAT_STEP,
+    STRIPE,
+    THREADS,
+    TILE_FAR,
+    TILE_LIMIT,
+    TILE_NEAR,
+    VALUE_ROWS,
+    VALUE_STEP,
+    VISION_DIM,
+    VISION_FULL,
+    WIDTH,
+    WORKSPACE,
+    A,
+    F,
+    G,
+    H,
+    V,
+    prefill_events,
+    verify_sources,
+)
+
+WINDOW = 2048  # Native Muse reference, independent of the CUDA implementation.
+
+
+def check(label, premises, goal, *, mutant=False):
+    s = z.Solver()
+    s.set(timeout=15_000)
+    s.add(*premises)
+    if s.check() != z.sat:
+        raise RuntimeError(f"{label}: empty or undecided domain")
+    s.add(z.Not(goal))
+    result = s.check()
+    if result != (z.sat if mutant else z.unsat):
+        reason = s.model() if result == z.sat else s.reason_unknown()
+        raise RuntimeError(f"{label}: {result} {reason}")
+    if mutant:
+        model = s.model()
+        coords = z.Ints(
+            "pos rows commit key query head saved_end shared media_start kind prior_kind "
+            "patches previous packed skipped previous_other other_patches"
+        )
+        witness = ", ".join(f"{a}={model[a]}" for a in coords if model[a] is not None)
+        print(f"counterexample: {label} ({witness})")
+    else:
+        print(f"proved: {label}")
+
+
+def small(a, b):
+    return z.If(a <= b, a, b)
+
+
+def large(a, b):
+    return z.If(a >= b, a, b)
+
+
+def between(x, start, end):
+    return z.And(start <= x, x < end)
+
+
+p, t, c, k, j, cap, chunk = z.Ints("pos rows commit key query cap chunk")
+STEP = [0 <= p, 1 <= t, t <= chunk, 128 <= chunk, chunk <= CHUNK, p + t <= cap, cap <= CAP]
+ROW = [*STEP, between(j, 0, t)]
+# A prefill commits all rows. A proposal includes the anchor at row zero.
+COMMIT = [*STEP, z.Or(c == t, z.And(t <= DW, 1 <= c, c <= t))]
+PAST = small(p, HISTORY)
+STREAMING = z.Or(
+    z.And(t >= PREFILL_WIDE_MIN, p >= PREFILL_WIDE_START), z.And(t >= PREFILL_MIN, p >= PREFILL_START)
+)
+# One arbitrary BF16 lane, for either K or V, on any layer and rank. No
+# restriction on padding, rejected rows, NaN payloads or an old branch.
+old, ref = (z.Array(name, z.IntSort(), z.BitVecSort(16)) for name in ("old", "reference"))
+
+
+def needed(end):
+    return z.And(0 <= k, k < end, k >= end - (WINDOW - 1))
+
+
+def visible(local):
+    return z.And(0 <= k, k <= p + j, k > p + j - WINDOW if local else True)
+
+
+def copies():
+    # Each d2d copies whole BF16 rows. Check the two intervals and both
+    # directions of the physical/logical row map, including a wrapped tail.
+    written = small(t, RING)
+    for name, size, width, count, start, tmp, space in (
+        ("SWA load", RING, 128, PAST, p - PAST, 0, chunk + WINDOW),
+        ("SWA store", RING, 128, written, p + t - written, PAST + t - written, chunk + WINDOW),
+        ("draft load", WINDOW, DK, PAST, p - PAST, 0, WINDOW + DW),
+    ):
+        at = start % size
+        first = small(size - at, count)
+        check(
+            f"{name} bounds",
+            STEP,
+            z.And(
+                start >= 0,
+                first >= 0,
+                at + first <= size,
+                first <= count,
+                count - first <= at,
+                tmp >= 0,
+                tmp + count <= space,
+                space * width * 2 < 2**31,
+            ),
+        )
+        physical = z.If(j < first, at + j, j - first)
+        check(
+            f"{name} row bijection",
+            [*STEP, between(j, 0, count)],
+            z.And(
+                physical == (start + j) % size,
+                (physical - at + size) % size == j,
+                tmp + j == start + j - (p - PAST),
+            ),
+        )
+
+
+def ring_step(size, *, draft=False, mutant=False):
+    # Target stores all proposals before rollback. DFlash stores only the
+    # committed prefix. Both truncate a long prefill before writing.
+    writes = c if draft else t
+    count = small(writes, size)
+    start = p + writes - count
+    slot = k % size
+    offset = (slot - start % size + size) % size
+    before = z.Implies(needed(p), old[slot] == ref[k])
+    after = z.If(offset < count, ref[start + offset], old[slot])
+    goal = z.And(
+        after == ref[k],
+        z.If(k < p, z.And(needed(p), offset >= count), z.And(offset < count, start + offset == k)),
+    )
+    domain = [*COMMIT, before, needed(p + c)]
+    if mutant:
+        domain += [p == 2048, t == 16, c == 1, k == 2]
+        goal = after == ref[k]  # demand differing BF16 payloads, not just a slot collision
+    name = "draft" if draft else "SWA"
+    check(f"{name} ring induction, size={size}", domain, goal, mutant=mutant)
+
+
+def global_step():
+    # The array beyond a checkpoint can contain *anything*. First replace
+    # [pos,pos+rows); future operations may retain only [0,pos+commit).
+    a = z.Int("retained_checkpoint")
+    before = z.Implies(between(k, 0, p), old[k] == ref[k])
+    after = z.If(between(k, p, p + t), ref[k], old[k])
+    check(
+        "global branch, stale suffix and rollback",
+        [*COMMIT, before, 0 <= a, a <= p, between(j, 0, t)],
+        z.And(
+            z.Implies(k < a, after == old[k]),
+            z.Implies(z.Or(visible(False), between(k, 0, p + c)), after == ref[k]),
+            z.Implies(z.And(j < c, visible(False)), k < p + c),
+        ),
+    )
+    n = 1_048_576
+    check(
+        "FULL_BENCH final chunk replay",
+        [*STEP, cap == n, p + t == n, t == chunk, chunk >= 4096],
+        z.And(t - 128 > 0, p + t - 128 == cap - 128, p + t - 128 >= p + WINDOW),
+    )
+
+
+def prefix():
+    # A cut after pos is bounded by size. Otherwise Rust uses size itself
+    # or the highest power of two <= size (the contract of usize::ilog2).
+    n, m, cut = z.Ints("prompt old_prompt cut")
+    size = small(small(large(p, 128), chunk), n - p)
+    rounded = size
+    for power in range(7, CHUNK.bit_length()):
+        rounded = z.If(2**power <= size, 2**power, rounded)
+    length = z.If(between(cut, p + 1, p + size + 1), cut - p, z.If(size < chunk, rounded, size))
+    check(
+        "Plan strictly advances",
+        [between(p, 0, n), n <= CAP, 128 <= chunk, chunk <= CHUNK],
+        z.And(1 <= length, length <= chunk, p + length <= n),
+    )
+
+    # First mismatch indices are the lengths of the corresponding common
+    # prefixes. Missing image entries use the end of their respective text.
+    token, image, prior = z.Ints("token_mismatch image_mismatch old_image_mismatch")
+    enabled, variant, scale, salt = z.Bools("enabled same_variant same_scale_bits same_cache_key")
+    identity = z.And(enabled, variant, scale, salt)
+    common = small(small(n, m), small(token, small(image, prior)))
+    last, a, b = z.Ints("last_shared new_end old_end")
+    live = z.Bool("still_matching")
+    extend = z.And(identity, live, a == b, a <= common)
+    shared = z.If(extend, a, last)
+    # One induction step of zip(...).take_while(...), with last=0 initially.
+    check(
+        "Prefix::shared stops at the first incompatible tile",
+        [
+            0 <= last,
+            last < a,
+            a <= n,
+            last < b,
+            b <= m,
+            0 <= token,
+            0 <= image,
+            0 <= prior,
+            z.Implies(last > 0, z.And(identity, last <= common)),
+        ],
+        z.And(
+            z.Implies(
+                shared > 0,
+                z.And(identity, shared <= token, shared <= image, shared <= prior, shared <= n, shared <= m),
+            ),
+            z.Implies(shared > last, z.And(live, a == b, shared == a)),
+        ),
+    )
+
+    # For sorted saved points rfind(x <= shared) equals this left fold.
+    # Sparse retention can remove arbitrary other points, never add a hit.
+    at, bound, best = z.Ints("saved_end shared cached")
+    candidate = z.If(at <= bound, at, best)
+    check(
+        "largest compatible checkpoint",
+        [0 <= best, best < at, best <= bound],
+        z.And(best <= candidate, candidate <= bound, z.Implies(at <= bound, at <= candidate)),
+    )
+    keep = z.Bool("selected_by_saves")
+    branch = [*STEP, p <= bound, bound <= cap, 0 < at, at <= cap, z.Implies(at <= bound, at <= p)]
+    safe = z.And(at <= bound, keep)
+    check("drop before writing a branch", branch, z.Implies(safe, at <= p))
+    check(
+        "retaining an incompatible descendant",
+        [*branch, p > 0, between(k, p, p + t)],
+        z.Implies(keep, k >= at),
+        mutant=True,
+    )
+    # Model one old point and one new tile. An explicit cancellation check
+    # cannot separate a completed worker change from its host list update.
+    stops, events = prefill_events()
+    drop, remove, publish, begin, restore, forward, save, push = events
+    phase = z.Int("completed_through")
+    requested = z.Bool("new_checkpoint")
+    dropped = z.And(z.Not(safe), phase >= drop)
+    removed = z.And(z.Not(safe), phase >= remove)
+    posted = z.And(requested, phase >= push)
+    check(
+        "host and worker agree at prefill cancellation checks",
+        [*branch, z.Or(*(phase == stop for stop in stops))],
+        z.And(removed == dropped, posted == z.And(requested, phase >= save)),
+    )
+    check(
+        "prefill drop, restore, forward and publish order",
+        [*branch, phase >= 0],
+        z.And(
+            z.Implies(removed, dropped),
+            z.Implies(z.And(phase >= publish, z.Not(removed)), at <= p),
+            z.Implies(phase >= begin, phase >= publish),
+            z.Implies(phase >= restore, phase >= begin),
+            z.Implies(phase >= forward, phase >= restore),
+            z.Implies(phase >= save, phase >= forward),
+            z.Implies(posted, phase >= save),
+        ),
+    )
+    # A restored checkpoint may fall inside an image. Never skip or erase
+    # an image if any row intersects the current step.
+    start, end = z.Ints("image_begin image_end")
+    check(
+        "lazy image intersection",
+        [*STEP, 0 <= best, best <= p, 0 <= start, end <= cap, between(k, start, end), between(k, p, p + t)],
+        z.And(end > best, end > p, start < p + t, between(k, large(start, p), small(end, p + t))),
+    )
+
+
+def media_prefix():
+    # One item is either one still or one temporal patch group. Both occupy
+    # n/4 positions. The two original tower calls have separate row counts.
+    n, previous, total, skipped = z.Ints("patches previous packed skipped")
+    start, kind, prior = z.Ints("media_start kind prior_kind")
+    other, old_other = z.Ints("other_patches previous_other")
+    item = [4 <= n, n <= 16384, n % 4 == 0, between(kind, 0, 2)]
+    seen = z.Array("counts", z.IntSort(), z.IntSort())
+    added = z.Store(seen, kind, seen[kind] + n)
+    # Induct from zero counters over the complete ordered list. Nonoverlap
+    # bounds the sum by four times the last consumed text position.
+    check(
+        "still/video counters preserve disjoint prefix counts",
+        [
+            *item,
+            0 <= start,
+            start + n / 4 <= CAP,
+            seen[0] >= 0,
+            seen[1] >= 0,
+            seen[0] + seen[1] <= 4 * start,
+            seen[0] % 4 == 0,
+            seen[1] % 4 == 0,
+        ],
+        z.And(
+            kind < PACKED_GROUPS,
+            added[0] == seen[0] + z.If(kind == 0, n, 0),
+            added[1] == seen[1] + z.If(kind == 1, n, 0),
+            added[0] + added[1] <= 4 * (start + n / 4),
+            added[kind] % 4 == 0,
+        ),
+    )
+
+    # Hold start, digest and grid fixed. previous and total are the counts
+    # for the respective item's modality, not the sums of both counters.
+    pack = [*item, n <= total, total % 4 == 0, 0 <= other, other % 4 == 0, total + other <= 4 * CAP]
+    common = [
+        *pack,
+        between(prior, 0, 2),
+        n <= previous,
+        previous % 4 == 0,
+        0 <= old_other,
+        old_other % 4 == 0,
+        previous + old_other <= 4 * CAP,
+        0 <= start,
+        start + n / 4 <= CAP,
+        0 <= p,
+        p <= CAP,
+    ]
+    old_key = large(n, small(previous, HOST_FULL))
+    new_key = large(n, small(total, HOST_FULL))
+    same = z.And(kind == prior if MEDIA_KIND else True, old_key == new_key)
+    old_rows = large(n, small(previous, VISION_FULL))
+    new_rows = large(n, small(total, VISION_FULL))
+    same_width = small(previous / 4, NORM_CELLS) == small(total / 4, NORM_CELLS)
+    same_class = z.Or(previous == total, z.And(previous >= VISION_FULL, total >= VISION_FULL))
+    check(
+        "ImageKey modality and linear shape",
+        common,
+        z.And(old_key == old_rows, new_key == new_rows, same == z.And(kind == prior, same_class)),
+    )
+    # A different key caps reuse at the start of this image/group, even
+    # when the old checkpoint ended partway through it.
+    check(
+        "restored media preserve modality, linear shape and RMS launch",
+        [*common, p <= z.If(same, CAP, start)],
+        z.Implies(start < p, z.And(kind == prior, old_rows == new_rows, same_width)),
+    )
+    fork = [*common, prior == 0, kind == 0, n == 48, previous == 48, total == 96, start == 519, p == 531]
+    check(
+        "omitting linear_rows from ImageKey",
+        [*fork, other == 0, old_other == 0],
+        z.Implies(start < p, old_rows == new_rows),
+        mutant=True,
+    )
+    # Replacing a later video by a still leaves the combined count at 96.
+    merged = large(n, small(previous + old_other, HOST_FULL)) == large(n, small(total + other, HOST_FULL))
+    check(
+        "combining still and video cache counts",
+        [*fork, old_other == 48, other == 0],
+        z.Implies(z.And(merged, start < p), old_rows == new_rows),
+        mutant=True,
+    )
+
+    # Prefix::new populates both counters before the completed media are
+    # skipped. Each later RPC looks up the full counter of that item.
+    live = [*pack, skipped >= 0, skipped % 4 == 0, skipped + n <= total]
+    packed = z.Store(z.Store(seen, kind, total), 1 - kind, other)
+    sent = packed[kind] if PACKED_BEFORE_SKIP else packed[kind] - skipped
+
+    def decoded(count):
+        wire = z.If(count == n, 0, count)  # omitted argument defaults to zero
+        return z.If(wire == 0, n, wire)
+
+    check(
+        "media after a hit still use the full modality pack",
+        live,
+        z.And(decoded(sent) == total, large(n, small(decoded(sent), VISION_FULL)) == new_key),
+    )
+    hit = [*live, n == 48, total == 96, skipped == 48]
+    check(
+        "counting only media after the hit",
+        [*hit, kind == 0, other == 0],
+        large(n, small(decoded(total - skipped), VISION_FULL)) == new_key,
+        mutant=True,
+    )
+    check(
+        "routing video groups to the still counter",
+        [*hit, kind == 1, other == 48],
+        large(n, small(decoded(packed[0]), VISION_FULL)) == new_key,
+        mutant=True,
+    )
+
+
+def checkpoint():
+    # transfer_window serializes K then V, rank by rank, optionally with
+    # draft layers following the 39 local layers inside each rank.
+    rank, layer, kv, byte, saved = z.Ints("rank layer kv byte snapshot_limit")
+    # RPCs can truncate unwritten rows; the offline job snapshots the full ring.
+    for size in (RING, WINDOW):
+        check(
+            f"restorable slots, size={size}",
+            [0 <= p, p <= CAP, needed(p), z.Or(saved == p, saved == RING)],
+            between(k % size, 0, small(saved, size)),
+        )
+    # Apply this Euclidean inverse twice, once per rank and once per K/V
+    # array. Keeping the lemma generic avoids expanding all possible lengths.
+    row, stride = z.Ints("serial stride")
+    address = row * stride + byte
+    check(
+        "snapshot byte inverse",
+        [row >= 0, stride > 0, between(byte, 0, stride)],
+        z.And(address / stride == row, address % stride == byte),
+    )
+    main_bytes, draft_bytes = small(saved, RING) * 256, small(saved, WINDOW) * DK * 2
+    for enabled, draft in ((False, False), (True, False), (True, True)):
+        per_rank = 39 * 2 * main_bytes + (5 * 2 * draft_bytes if enabled else 0)
+        base = 39 * 2 * main_bytes if draft else 0
+        width = draft_bytes if draft else main_bytes
+        index = layer if draft else layer - layer / 4
+        domain = [
+            1 <= saved,
+            saved <= CAP,
+            between(rank, 0, 2),
+            between(kv, 0, 2),
+            between(byte, 0, width),
+            between(layer, 0, 5 if draft else 52),
+            True if draft else layer % 4 != 3,
+        ]
+        serial = index * 2 + kv
+        relative = base + serial * width + byte
+        ordinal = serial / 2
+        decoded = ordinal if draft else ordinal + ordinal / 3
+        check(
+            f"snapshot layout, enabled={enabled}, draft={draft}",
+            domain,
+            z.And(
+                between(relative, 0, per_rank),
+                rank * per_rank + relative < 2 * per_rank,
+                (relative >= 39 * 2 * main_bytes) == draft,
+                serial >= 0,
+                decoded == layer,
+                serial % 2 == kv,
+            ),
+        )
+
+
+def draft_taps():
+    # tap_feature stores the last min(t,2048) rows; a partially accepted
+    # block can only have <= DW rows, so it never has a truncated front.
+    off = large(0, t - WINDOW)
+    count = small(c, WINDOW)
+    check(
+        "draft committed tap rows",
+        [*COMMIT, between(j, 0, count)],
+        z.And(
+            p + off + j == p + c - count + j,
+            off + j < c,
+            j < WINDOW,
+            between((p + off + j) % WINDOW, 0, WINDOW),
+        ),
+    )
+    n = z.Int("prompt_length")
+    check(
+        "CLI tap omission cannot affect final history",
+        [*STEP, p + t <= n, n <= cap, p + t <= n - WINDOW],
+        z.Implies(between(k, p, p + t), z.Not(needed(n))),
+    )
+    layer, channel = z.Ints("layer channel")
+    h, dh = H, H * 5 // 2
+    i = layer / 12 * h + channel
+    rank = z.Int("rank")
+    check(
+        "draft tap and rank ownership",
+        [between(layer, 0, 52), between(channel, 0, h), between(rank, 0, 2)],
+        z.And(
+            (layer % 12 == 1) == z.Or(*(layer == l for l in (1, 13, 25, 37, 49))),
+            ((i - rank * dh) % 2**32 < dh) == between(i - rank * dh, 0, dh),
+            z.Implies(layer % 12 == 1, z.Xor(between(i, 0, dh), between(i - dh, 0, dh))),
+        ),
+    )
+
+
+def prepared_rows():
+    rank, head, channel = z.Ints("rank head channel")
+    lanes = [*ROW, between(rank, 0, 2), between(head, 0, HEADS), between(channel, 0, 128)]
+    i = channel % 64
+    half = channel / 64
+    q = head * 128 + i + half * 64
+    key = HEADS * 128 + i + half * 64
+    value = HEADS * 128 + i + 128 + half * 64
+    check(
+        "preparekv Q/K/V lanes and repeat_kv",
+        lanes,
+        z.And(
+            between(q, 0, 2048),
+            key == 2048 + channel,
+            value == 2176 + channel,
+            (rank * HEADS + head) / 16 == rank,
+            (j * 2048 + q) / 128 == j * HEADS + head,
+            j * 4352 + value < chunk * 4352,
+            chunk * 4352 < 2**31,
+        ),
+    )
+    for name, size in (("global", 0), ("SWA", RING), ("draft", WINDOW)):
+        past = PAST if size else p
+        width = DK if name == "draft" else 128
+        limit = WINDOW + DW if name == "draft" else chunk + WINDOW if size else cap
+        domain = [*ROW, t <= DW if name == "draft" else True]
+        check(f"{name} appended rows", domain, z.And(past + j < limit, limit * width * 2 < 2**31))
+        col = k - (p - past)
+        slot = k % size if size else k
+        before = z.Implies(needed(p) if size else between(k, 0, p), old[slot] == ref[k])
+        read = z.If(col < past, old[slot], ref[p + (col - past)])
+        check(f"{name} staged KV bits", [*domain, before, between(col, 0, past + t)], read == ref[k])
+
+
+def ceildiv(n, d):
+    return (n + d - 1) / d
+
+
+def target_mask():
+    # native_attention advances by tile, except for a possibly shorter last
+    # batch. Check its actual division separately from each in-batch mask.
+    limit, u, tile = z.Ints("limit tile_begin tile")
+    padded = ceildiv(limit, 16) * 16
+    chosen = small(256, SCORES / (HEADS * padded))
+    check(
+        "tile capacity",
+        [1 <= limit, limit <= CAP],
+        z.And(1 <= chosen, chosen <= 256, chosen * HEADS * padded <= SCORES),
+    )
+    actual, ld, maximum = z.Ints("actual_rows stride padded_limit")
+    check(
+        "score allocation by tile and stride",
+        [1 <= actual, actual <= tile, 1 <= ld, ld <= maximum, tile * HEADS * maximum <= SCORES],
+        actual * HEADS * ld <= SCORES,
+    )
+    rows = small(t - u, tile)
+    batch = [*ROW, 1 <= tile, tile <= 256, between(u, 0, t)]
+    # Initially u=0. Each step hands exactly the unprocessed suffix to
+    # u+tile, or reaches t in a final shorter batch.
+    check(
+        "tile partition",
+        batch,
+        z.And(
+            0 < rows,
+            rows <= tile,
+            u + rows == small(u + tile, t),
+            z.Implies(u <= j, z.Xor(between(j, u, u + rows), u + tile <= j)),
+            z.Implies(u + tile < t, between(t - u - tile, 1, t - u)),
+        ),
+    )
+    for local in (False, True):
+        past = PAST if local else p
+        start = past + u
+        skip = large(0, start + 1 - WIDTH) if local else 0
+        n = start + rows - skip
+        bound = z.IntVal(WIDTH + 256) if local else past + t
+        capacity = ceildiv(bound, 16) * 16
+        end = start - skip + (j - u) + 1
+        first = large(0, end - WIDTH) if local else 0
+        for narrow in (False, True):
+            materialized = z.Or(local, z.Not(STREAMING))
+            domain = [*batch, between(j, u, u + rows), (t <= 16) == narrow, materialized]
+            stride = ceildiv(small(n, WIDTH) if local and narrow else n, 16) * 16
+            offset = first if narrow else 0
+            left, right = first - offset, end - offset
+            col = k - (p - past + skip + offset)
+            selected = z.And(between(col, 0, stride), between(col, left, right))
+            check(
+                f"Batch mask, local={local}, narrow={narrow}",
+                domain,
+                z.And(
+                    0 <= skip,
+                    skip + n <= past + t,
+                    n <= bound,
+                    bound <= CAP,
+                    stride <= capacity,
+                    stride % 16 == 0,
+                    stride <= CAP,
+                    0 <= left,
+                    left < right,
+                    right <= stride,
+                    offset + right <= n,
+                    selected == visible(local),
+                ),
+            )
+            if narrow:
+                check(
+                    f"decode and single-row key order, local={local}",
+                    domain,
+                    z.And(
+                        left == 0,
+                        right == (small(p + j + 1, WINDOW) if local else p + j + 1),
+                        p - past + skip + offset == p + j + 1 - right,
+                    ),
+                )
+            if local and not narrow:
+                check(
+                    "off-by-one mask",
+                    [*domain, u == 0, t == 17, tile == 256],
+                    z.And(between(col, 0, stride), between(col, left - 1, right)) == visible(local),
+                    mutant=True,
+                )
+
+
+def shared_buffers():
+    # Offsets in BF16 elements. Hidden is consumed before the Q/K/V
+    # views become live; activation starts after the ring stores.
+    q = chunk * A
+    sk = q + chunk * A
+    sv = sk + (chunk + WINDOW) * DIM
+    hidden = chunk * (F - H)
+    active = (PAST + t) * DIM
+    check(
+        "target activation, Q and SWA scratch views",
+        STEP,
+        z.And(
+            t * A <= q,
+            q + t * A <= sk,
+            sk + active <= sv,
+            sv + active <= chunk * F,
+            hidden >= 0,
+            hidden + t * H <= chunk * F,
+            chunk * F * 2 < 2**31,
+        ),
+    )
+    # Draft branch has its own shorter lifetime; Q and the temporary K/V
+    # remain distinct from the convolution coefficients and LSE.
+    kv = (WINDOW + DW) * DK
+    dkey = DW * F
+    dvalue = dkey + kv
+    coeff = dvalue + kv
+    lse = coeff + 2 * DC * DW
+    check(
+        "draft scratch, coefficients, LSE and query",
+        [*STEP, chunk >= 2048, t <= DW],
+        z.And(
+            t * F <= dkey,
+            dkey + (PAST + t) * DK <= dvalue,
+            dvalue + (PAST + t) * DK <= coeff,
+            coeff % 2 == 0,
+            coeff + 2 * DC * t <= lse,
+            lse + 2 * 128 * HEADS <= q,
+            q + t * A <= hidden,
+        ),
+    )
+    # Projection, MLP intermediates and TP partials reuse the FP32 base.
+    # Only a narrow vocabulary projection is live alongside packed scores.
+    rpc, out = z.Bool("rpc"), z.Int("out")
+    max_rows = z.If(rpc, DW, 128)
+    scratch = DW * (V // 4)
+    capacity = large(chunk * 2 * F, scratch + max_rows * V)
+    check(
+        "projection and scores workspace",
+        [*STEP, 0 <= out, out <= t, out <= max_rows],
+        z.And(
+            t * H <= capacity,
+            t * G <= capacity,
+            t * 2 * F <= capacity,
+            z.Implies(out <= DW, out * (V // 4) <= scratch),
+            scratch + out * V <= capacity,
+            capacity * 4 < 2**31,
+        ),
+    )
+    # Draft phases run between target steps. Only the lower FP32 p prefix
+    # may coexist with draft state, including the 2048-row FC sum.
+    dx = chunk * H
+    check(
+        "draft FP32 state after FC, KV, proposal projections and scores",
+        [*STEP, chunk >= WINDOW, t <= WINDOW],
+        z.And(
+            t * H <= dx,
+            t * 2 * DK <= dx,
+            DW * 2 * F <= dx,
+            DW * A <= dx,
+            scratch + DW * V <= dx,
+            dx + t * H <= capacity,
+            dx + DW * H <= capacity,
+        ),
+    )
+    # During a vision RPC, permutation indices occupy two BF16 slots each.
+    # The final RMS writes x only after the last read of the permutation.
+    patches, total = z.Ints("vision_patches packed")
+    cells = patches / 4
+    linear = large(patches, small(total, VISION_FULL))
+    check(
+        "vision BF16 state, permutation, angles and final projection",
+        [
+            *STEP,
+            chunk >= 4096,
+            between(patches, 4, 16385),
+            patches % 4 == 0,
+            patches <= total,
+            total <= CAP * 4,
+            total % 4 == 0,
+        ],
+        z.And(
+            (patches * VISION_DIM) % 2 == 0,
+            patches * (VISION_DIM + 2 + 96) <= chunk * H,
+            patches * 1176 <= patches * VISION_DIM,
+            patches * VISION_DIM <= linear * VISION_DIM,
+            2 * linear * VISION_DIM <= 2 * chunk * H,
+            linear / 4 * H <= 2 * chunk * H,
+            cells * H <= chunk * H,
+            cells * H * 2 < 2**31,
+        ),
+    )
+    first, length = z.Ints("image_start image_rows")
+    begin, end = large(p, first), small(p + t, first + length)
+    check(
+        "BF16 media copy, source and destination row bounds",
+        [*STEP, 0 <= first, 0 < length, length <= 4096, first + length <= cap, end > begin],
+        z.And(
+            begin >= p,
+            begin >= first,
+            (begin - p + end - begin) * H <= chunk * H,
+            (begin - first + end - begin) * H <= length * H,
+            (end - begin) * H * 2 < 2**31,
+        ),
+    )
+
+
+def split_size(n):
+    return z.If(n <= 8192, 128, z.If(n <= 65536, 512, 2048))
+
+
+def long_attention():
+    # Global sub-batch: p is Batch::past, t is Batch::rows. Even a wide
+    # prefill may have a final batch of fewer than 17 query positions.
+    n = p + t
+    ld = ceildiv(n, 16) * 16
+    m = t * HEADS
+    h = z.Int("head")
+    row = j * HEADS + h
+    end = p + row / HEADS + 1
+    score_pack = (k / LANES) * LANES
+    # A short batch spanning LONG remains on the original path, which
+    # splits by each row's length. A long batch splits by its first row.
+    used = z.If(p >= LONG, split_size(p + 1), split_size(end))
+    check(
+        "decode PV split across long dispatch",
+        [*ROW, t <= DW, between(h, 0, HEADS)],
+        z.And(used == split_size(p + j + 1), z.Implies(p >= LONG, used == 2048)),
+    )
+    check(
+        "early dispatch loses a PV split",
+        [*ROW, p == LONG - 1, t == 2, j == 1, k == p + j],
+        k / split_size(p + 1) < ceildiv(p + j + 1, split_size(p + j + 1)),
+        mutant=True,
+    )
+
+    for narrow, keys, split, step in ((True, 64, 2048, 64), (False, 128, STRIPE, 32)):
+        mode = "narrow" if narrow else "wide"
+        batch = [*ROW, p >= LONG, t <= (DW if narrow else 256), between(h, 0, HEADS)]
+        parts = ceildiv(n, split)
+        nt = ceildiv(n, keys)
+        segments = ceildiv(ld, STRIPE)
+        # Peaks, sums, then PV partials reuse the same prefix. The float2
+        # statistics start after that entire prefix and stay live during PV.
+        check(
+            f"long {mode} live workspace",
+            [*batch, m * ld <= SCORES],
+            z.And(
+                nt <= parts * DIM,
+                segments <= parts * DIM,
+                segments <= THREADS,
+                m * (parts * DIM + 2) * 4 <= WORKSPACE - 2 * SCORES,
+                nt <= 65535,
+                parts <= 65535,
+            ),
+        )
+        shapes = ((16, t == 1), (32, t == 2), (64, t >= 3)) if narrow else ((128, True),)
+        for shape, eligible in shapes:
+            pv_rows = 64 if shape == 128 else shape
+            my = 1 if pv_rows == 16 else 2
+            row0 = row / pv_rows * pv_rows
+            y = (row % pv_rows) / (my * 16) * my * 16
+            i = ((row % pv_rows) / 16) % my
+            query = (row0 + y) / HEADS + i
+            check(
+                f"long {shape} head groups",
+                [*batch, eligible],
+                z.And(
+                    row / shape < ceildiv(m, shape),
+                    row / pv_rows < ceildiv(m, pv_rows),
+                    query == j,
+                    row0 + y + 16 * i + h == row,
+                ),
+            )
+        selected = z.And(between(k, 0, ld), score_pack + k % LANES < end)
+        check(
+            f"long {mode} causal and padding",
+            batch,
+            z.And(
+                selected == visible(False),
+                ld <= nt * keys,
+                z.Implies(
+                    between(k, 0, ld), z.And(score_pack + LANES <= ld, k / keys < nt, k / STRIPE < segments)
+                ),
+            ),
+        )
+        part = k / split
+        key = k / step * step
+        mma = key + (k % step) / 16 * 16
+        merged = ceildiv(end, split_size(end)) if narrow else parts
+        check(
+            f"long {mode} PV split, tail and merge",
+            [*batch, visible(False)],
+            z.And(
+                merged <= parts,
+                part < merged,
+                part * split <= key,
+                key < small((part + 1) * split, n),
+                mma < end,
+                mma + k % 16 == k,
+                k < n,
+                score_pack + LANES <= ld,
+            ),
+        )
+
+
+def attention_storage():
+    ld, m, n, x = z.Ints("stride packed_rows length column")
+    segments = ceildiv(ld, STRIPE)
+    legal = [1 <= m, m <= 256 * HEADS, 1 <= ld, ld <= CAP, ld % 16 == 0, m * ld <= SCORES]
+    space = WORKSPACE - SCORES * 2
+    check(
+        "score, statistics and wide PV workspace",
+        legal,
+        z.And(
+            segments <= THREADS,
+            m * (segments + 2) * 4 <= space,
+            m * segments * DIM * 4 <= space,
+            WORKSPACE <= (V // 4) * H * 2,
+        ),
+    )
+    lo, hi = z.Ints("begin end")
+    stripe = x / STRIPE
+    pack = (x % STRIPE) / LANES
+    step, thread = pack / THREADS, pack % THREADS
+    off = stripe * STRIPE + (step * THREADS + thread) * LANES
+    whole = z.And(off + LANES <= hi, off + LANES > lo)
+    tail = z.And(off < hi, off + LANES > hi, off + x % LANES < hi)
+    reads = z.Or(whole, tail)
+    check(
+        "softmax stripe and Pack coverage",
+        [*legal, between(x, 0, ld), 0 <= lo, lo < hi, hi <= ld],
+        z.And(
+            stripe < segments,
+            step < STRIPE // (THREADS * LANES),
+            off + x % LANES == x,
+            off + LANES <= ld,
+            z.Implies(between(x, lo, hi), reads),
+            z.Implies(reads, x < hi),
+        ),
+    )
+    # Dot and PV enumerate the same columns. The inverse map includes the
+    # partial tile staged through load_kv and the row-specific split size.
+    h = z.Int("head")
+    columns = [1 <= n, n <= CAP, between(x, 0, n), between(h, 0, HEADS)]
+    block, warp = x / 64, x % 64 / 16
+    key = (block * 4 + warp) * 16
+    lane = h * 2 + (x % 16) / LANES
+    check(
+        "decode QK grouped heads and tail",
+        [*columns, n <= ld, ld <= CAP, ld % 16 == 0],
+        z.And(
+            block < ceildiv(ld, 64),
+            warp < 4,
+            lane < 32,
+            lane / 2 == h,
+            key + 16 <= ld,
+            key + lane % 2 * LANES + x % LANES == x,
+            key < n,
+            x % 16 < n - key,
+        ),
+    )
+    split = split_size(n)
+    begin = x / split * split
+    tile = begin + ((x - begin) / 16) * 16
+    parts = ceildiv(n, split)
+    check(
+        "decode PV split and merge",
+        columns,
+        z.And(
+            x / split < parts,
+            begin <= tile,
+            tile < small(begin + split, n),
+            tile + x % 16 == x,
+            x % 16 < n - tile,
+            parts * 16 * HEADS * DIM * 4 <= space,
+        ),
+    )
+    full, tail = n / STRIPE, n % STRIPE
+    check(
+        "prefill PV full stripes and tail",
+        columns,
+        z.And(
+            stripe < ceildiv(n, STRIPE),
+            ceildiv(n, STRIPE) == ceildiv(ceildiv(n, 16) * 16, STRIPE),
+            z.Or(stripe < full, z.And(stripe == full, x % STRIPE < tail)),
+        ),
+    )
+
+
+def streaming_prefill():
+    # Native prefill recomputes each score for the peak, denominator and
+    # output. The first two passes share a launch shape. The third changes
+    # both query and key tiling; prove the same absolute mask for both.
+    h = z.Int("head")
+    check(
+        "global streaming dispatch thresholds",
+        STEP,
+        z.And(STREAMING == z.And(p >= 8192, t >= z.If(p < 65536, 256, 64)), z.Implies(STREAMING, t > DW)),
+    )
+    domain = [*ROW, STREAMING, between(h, 0, HEADS)]
+    near = p + t <= TILE_LIMIT
+    u = z.If(near, j / TILE_NEAR * TILE_NEAR, j / TILE_FAR * TILE_FAR)
+    rows = small(t - u, z.If(near, TILE_NEAR, TILE_FAR))
+    n = p + u + rows
+    m = rows * HEADS
+    segments = ceildiv(ceildiv(n, 16) * 16, STRIPE)
+    packed = (j - u) * HEADS + h
+    check(
+        "streaming prefill batches and statistics",
+        domain,
+        z.And(
+            u <= j,
+            j < u + rows,
+            u + rows <= t,
+            between(packed, 0, m),
+            segments == ceildiv(n, STRIPE),
+            1 <= segments,
+            segments <= THREADS,
+            m * segments * DIM % 2 == 0,
+            m * (segments * DIM + 2) * 4 <= WORKSPACE,
+        ),
+    )
+    for condition, width, count in ((near, 512, 64), (z.Not(near), 128, 256)):
+        check(
+            f"streaming {width}-query workspace",
+            [*domain, condition],
+            z.And(
+                rows <= width,
+                segments <= count,
+                m * (segments * DIM + 2) * 4 <= width * HEADS * (count * DIM + 2) * 4,
+            ),
+        )
+    check(
+        "using the wide query tile at maximum context",
+        [*domain, p + t == CAP, t == TILE_NEAR, j == 0],
+        TILE_NEAR * HEADS * (ceildiv(p + t, STRIPE) * DIM + 2) * 4 <= WORKSPACE,
+        mutant=True,
+    )
+    # Peak and sum write [row, split]. PV writes [split, row, channel].
+    # Statistics begin after the largest of these three live prefixes.
+    part, channel = z.Ints("part channel")
+    pv = (part * m + packed) * DIM + channel
+    check(
+        "streaming partials, stats and merge",
+        [*domain, between(part, 0, segments), between(channel, 0, DIM)],
+        z.And(
+            packed * segments + part < m * segments * DIM,
+            pv == part * (m * DIM) + packed * DIM + channel,
+            pv < m * segments * DIM,
+        ),
+    )
+
+    for mode, group, step, planes in (
+        ("peak/sum", STAT_ROWS, STAT_STEP, 1),
+        ("output", VALUE_ROWS, VALUE_STEP, 2),
+    ):
+        block = packed / group
+        warp = packed % group / HEADS
+        row = block * group + warp * HEADS
+        end = p + u + row / HEADS + 1
+        check(
+            f"streaming {mode} heads",
+            domain,
+            z.And(
+                block < ceildiv(m, group),
+                warp < 2 * group // 32,
+                row + h == packed,
+                row + HEADS <= m,
+                end == p + j + 1,
+            ),
+        )
+        # Reconstruct the two adjacent keys of a register pair. This
+        # also covers padded keys in a final, incomplete panel.
+        split = k / STRIPE
+        key0 = split * STRIPE
+        panel = (k - key0) / step
+        key = key0 + panel * step
+        tile = key + (k % step) / 16 * 16
+        lane = (h % 8) * 4 + (k % 8) / 2
+        pair_index = h / 8 + (k % 16) / 8 * 2
+        pair = tile + (lane % 4) * 2 + (pair_index / 2) * 8
+        visited = z.And(between(split, 0, segments), key < small(key0 + STRIPE, n))
+        applies = z.And(visited, tile < end if planes == 2 else True)
+        check(
+            f"streaming {mode} register pairs",
+            [between(h, 0, HEADS)],
+            z.And(
+                lane < 32,
+                pair_index < 4,
+                lane / 4 + 8 * (pair_index % 2) == h,
+                pair + k % 2 == k,
+            ),
+        )
+        # Substitute the proved register-key and query-row identities.
+        cutoff = p + j + 1
+        selected = z.And(
+            visited, tile < cutoff if planes == 2 else True, z.Or(key + step <= cutoff, k < cutoff)
+        )
+        check(
+            f"streaming {mode} causal mask and tail",
+            domain,
+            z.And(
+                selected == visible(False),
+                z.Implies(between(k, 0, n), z.And(visited, key <= k, k < key + step)),
+            ),
+        )
+        if planes == 2:
+            check(
+                "streaming missing upper-key mask",
+                [*domain, p == PREFILL_START, t == PREFILL_MIN, j == 0, k == p + 1],
+                z.And(applies, pair < end) == visible(False),
+                mutant=True,
+            )
+        # Each iteration consumes one double-buffered panel. A prefetch
+        # targets the other buffer, which becomes current on the next step.
+        cursor = panel % 2
+        width = planes * step
+        sm_rows = max(group, 2 * width)
+        check(
+            f"streaming {mode} double buffer",
+            [*domain, visited],
+            z.And(
+                (panel + 1) % 2 == 1 - cursor,
+                cursor != 1 - cursor,
+                (cursor + 1) * width <= sm_rows,
+                z.Implies(panel == 0, cursor == 0),
+                z.Implies(panel > 0, z.And(key - step >= key0, cursor == 1 - (panel - 1) % 2)),
+            ),
+        )
+        # panel() stages Q once, then K and (only in the output pass) V.
+        # Copy indices count eight BF16s. Invalid source rows are zero-filled.
+        for tag, count, base, bound in (("Q", group, block * group, m), ("KV", step, key, n)):
+            index = z.Int("vector")
+            cta = 2 * group
+            d = DIM // LANES
+            r, col = index / d, index % d * LANES
+            off = z.If(base + r < bound, base + r, 0) * DIM + col
+            plane = z.Int("plane")
+            start = 0 if tag == "Q" else cursor * width
+            dest = start + plane * count + r
+            check(
+                f"streaming {mode} {tag} panel",
+                [
+                    *domain,
+                    visited,
+                    between(index, 0, count * d),
+                    between(plane, 0, 1 if tag == "Q" else planes),
+                ],
+                z.And(
+                    index / cta < count * d // cta,
+                    index / cta * cta + index % cta == index,
+                    0 <= off,
+                    off + LANES <= bound * DIM,
+                    col + LANES <= DIM,
+                    between(dest, 0, sm_rows),
+                    (dest - start) / count == plane,
+                    (dest - start) % count == r,
+                    (dest * (DIM + 8) + col) % LANES == 0,
+                ),
+            )
+
+
+def draft_mask():
+    # The only draft query tile is 64 x 64. Is_local causes masking
+    # even in the kernel's non-causal main loop.
+    nq, nk = t, PAST + t
+    col = k - (p - PAST)
+    first = large(0, nk - nq - 2047) / 64
+    last = small((nk + 63) / 64, (64 + nk - nq + nq + 63) / 64)
+    left = large(0, j + nk - nq - 2047)
+    right = small(nk, j + 1 + nk - nq + nq)
+    selected = z.And(between(col / 64, first, last), between(col, left, right))
+    check(
+        "draft context plus bidirectional proposal",
+        [*ROW, 2 <= t, t <= DW],
+        z.And(
+            nq <= 64,
+            selected == z.And(0 <= k, k > p + j - WINDOW, k < p + t),
+            z.Implies(between(k, p, p + t), selected),
+        ),
+    )
+
+
+def main():
+    verify_sources()
+    print(f"Z3 {z.get_version_string()}")
+    check("empty cache base case", [p == 0], z.And(z.Not(needed(p)), z.Not(between(k, 0, p))))
+    copies()
+    ring_step(RING)
+    ring_step(WINDOW, draft=True)
+    ring_step(WINDOW, mutant=True)
+    global_step()
+    prefix()
+    media_prefix()
+    checkpoint()
+    draft_taps()
+    prepared_rows()
+    target_mask()
+    shared_buffers()
+    attention_storage()
+    long_attention()
+    streaming_prefill()
+    draft_mask()
+
+
+if __name__ == "__main__":
+    main()

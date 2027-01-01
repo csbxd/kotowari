@@ -1,0 +1,206 @@
+"""Bind the KV model to the reviewed CUDA code, without running the engine."""
+
+import os
+import re
+from hashlib import sha256
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CUDA = ROOT / "cuda"
+
+
+def fragment(src, start, stop):
+    if src.count(start) != 1:
+        raise ValueError(f"missing or ambiguous fragment {start!r}")
+    i = src.index(start)
+    return src[i : src.index(stop, i)]
+
+
+def numbers(src, pattern):
+    (result,) = re.findall(pattern, src)
+    return tuple(map(int, result)) if isinstance(result, tuple) else int(result)
+
+
+engine = (CUDA / "engine.cu").read_text()
+ops = (CUDA / "ops.cuh").read_text()
+draft = (CUDA / "draft_ops.cuh").read_text()
+native = (CUDA / "native_attention.cuh").read_text()
+prefill = (CUDA / "native_prefill.cuh").read_text()
+PREFILL_WIDE_MIN, PREFILL_WIDE_START, PREFILL_MIN, PREFILL_START = numbers(
+    native, r"if \(!local && \(\(t >= (\d+) && past >= (\d+)\) \|\| \(t >= (\d+) && past >= (\d+)\)\)\)"
+)
+TILE_LIMIT, TILE_NEAR, TILE_FAR = numbers(native, r"int tile = past \+ t <= (\d+) \? (\d+) : (\d+);")
+STAT_ROWS, STAT_STEP, VALUE_ROWS, VALUE_STEP = numbers(
+    prefill, r"int StatsRows = (\d+), StatsStep = (\d+), ValueRows = (\d+), ValueStep = (\d+);"
+)
+CHUNK, CAP = numbers(engine, r"REQ\(chunk >= 128 && chunk <= (\d+) && cap > 0 && cap <= (\d+)\);")
+H, F, A, G, V, RING = numbers(
+    ops, r"int H = (\d+), F = (\d+), A = (\d+), G = (\d+), V = (\d+), RING = (\d+);"
+)
+DK, DC, DW = numbers(draft, r"DK = (\d+), DC = (\d+), DW = (\d+);")
+LONG = numbers(native, r"if \(!batch.local && batch.past >= (\d+)\)")
+HISTORY = numbers(engine, r"int past = local \? min\((\d+), pos\) : pos;")
+HEADS, DIM, WIDTH = numbers(native, r"int heads = (\d+), dim = (\d+), window = (\d+);")
+STRIPE, THREADS, LANES = numbers(native, r"int stripe = (\d+), threads = (\d+), lanes = (\d+);")
+SCORES = numbers(native, r"score_capacity = (\d+) << 20;") << 20
+WORKSPACE = numbers(native, r"workspace_bytes = (\d+) << 20;") << 20
+
+
+slot = (ROOT / "src/slot.rs").read_text()
+vision = (CUDA / "vision.cuh").read_text()
+slot_prefill = fragment(slot, 'let cache = params["cache_prompt"]', "Ok(Timing {")
+PACKED_GROUPS = numbers(slot, r"let mut packed = \[0usize; (\d+)\];")
+PACKED_BEFORE_SKIP = slot_prefill.index("Prefix::new(prompt,") < slot_prefill.index(".skip_while(")
+MEDIA_KIND = "video: bool," in fragment(slot, "struct ImageKey {", "\n}")
+HOST_BITS, HOST_DIM = numbers(
+    slot, r"const FULL_ROWS: usize = 4 \* \(\(1 << (\d+)\) / \(4 \* (\d+) \* size_of::<f32>\(\)\) \+ 1\);"
+)
+VISION_BITS = numbers(vision, r"constexpr size_t LT_BYTES = 1 << (\d+);")
+VISION_DIM = numbers(vision, r"constexpr int D = (\d+),")
+NORM_CELLS = numbers(vision, r"rows <= min\(cells, (\d+)\)")
+HOST_FULL = 4 * ((1 << HOST_BITS) // (4 * HOST_DIM * 4) + 1)
+VISION_FULL = 4 * ((1 << VISION_BITS) // (4 * VISION_DIM * 4) + 1)
+
+
+def reviewed(label, expected, *sections):
+    digest = sha256("\n".join(sections).encode()).hexdigest()
+    if digest != expected:
+        raise ValueError(f"review {label} against the KV model before accepting source changes ({digest})")
+
+
+def verify_engine(source):
+    reviewed(
+        "KV allocation, copies and attention dispatch",
+        "9735c9e828456a97330b793d3d77d2e0dcf49ea23b4ee071c01dfd67341bbded",
+        fragment(source, "void d2d(", "int errors()"),
+        fragment(source, "wbuf = alloc<B>(", "CHECK(cudaHostAlloc(&staging"),
+        fragment(source, "a = alloc<B>(size_t(chunk) * F);", "CHECK(cudaHostAlloc(&cpu"),
+        fragment(source, "void mlp(", "void finish("),
+        fragment(source, "void ring(", "void mlp("),
+        fragment(source, "vector<int> step(", "for (int i = 0; i < t; i++)"),
+        fragment(ops, "using B =", "RING ="),
+        fragment(ops, "__global__ void preparekv(", "template <bool MLP>"),
+    )
+    reviewed(
+        "vision scratch and BF16 media transfer",
+        "9e240ce5c753c7e08223472bf6dcab25493ef693c53ec488707303635a801c27",
+        fragment(source, "struct Media {", "vector<Media> media;"),
+        fragment(source, "for (auto &m : media)", 'TRACE_PREFILL(write(r.s, r.id, -1, "embed"'),
+        fragment(vision, "constexpr int D =", "struct Group"),
+        fragment(vision, "void normalize(", "// ATen dispatches"),
+        fragment(vision, "vector<uint16_t> encode(", "    vector<int> order, windows;"),
+        fragment(vision, "    REQ(chunk >= 4096);", "    angles<<<"),
+        fragment(vision, "            shuffle<<<", "    return result;"),
+    )
+
+
+def prefill_events():
+    # The positions model cancellation at statement boundaries in one
+    # prefill iteration. Interrupted worker RPCs need a fresh worker.
+    region = slot_prefill
+    stops = [0, *(m.start() for m in re.finditer(re.escape("check(cancelled)?;"), region)), len(region)]
+    return stops, tuple(
+        region.index(label)
+        for label in (
+            'format!("drop {at}")',
+            "self.checkpoints.remove(i)",
+            "self.prefix.insert(prefix)",
+            "self.worker.begin(",
+            'format!("restore {cached}")',
+            ".forward(pos,",
+            'format!("save {end}")',
+            "self.checkpoints.push(end)",
+        )
+    )
+
+
+def worker_kv():
+    # Bind only checkpoint and KV-changing commands. Diagnostic score
+    # requests and sampling internals are outside the cache proof.
+    worker = (CUDA / "worker.cuh").read_text()
+    yield fragment(worker, "struct Checkpoint {", "int worker()")
+    for guard in (
+        'cmd == "begin"',
+        'cmd == "vision"',
+        'cmd == "forward"',
+        'cmd == "save" || cmd == "restore" || cmd == "drop"',
+        'cmd == "next"',
+    ):
+        yield fragment(worker, f"if ({guard}) {{", "\n        } else")
+
+
+def verify_sources():
+    if (CHUNK, CAP, RING, DK, DW, HISTORY) != (12288, 1048576, 2064, 512, 16, 2047):
+        raise ValueError("review cache shape or position bounds")
+    verify_engine(engine)
+    try:
+        verify_engine(engine.replace("at = offset % RING", "at = (offset + 1) % RING"))
+    except ValueError:
+        print("source guard rejected shifted ring offset")
+    else:
+        raise RuntimeError("undetected ring offset mutation")
+    media = (ROOT / "src/media.rs").read_text()
+    video = (ROOT / "src/media/video.rs").read_text()
+    reviewed(
+        "media cache identity",
+        "564793cc5cb02ff6ae78d8c16e9a42d332e11b9af7a3bec3c1c68a05b0ff54ba",
+        fragment(media, "Ok(ImageInput {", "\n    })"),
+        fragment(media, "pub fn count(&self)", "\n    }"),
+        fragment(video, "let second = pair.get(1)", "\n"),
+        fragment(video, "let digest = Sha256::new()", "\n        });"),
+    )
+    reviewed(
+        "cold tiles, prefix identity and branch selection",
+        "face5dee6782e4f263bdfda8acf435bb75fdd165fb8c84dc9ba73e5219938aa7",
+        fragment(slot, "fn new(ids:", "struct Worker"),
+        fragment(slot, "async fn vision(", "\n    }"),
+        slot_prefill,
+        fragment(
+            (ROOT / "src/assets.rs").read_text(),
+            'let text = &root["text_config"];',
+            'let vision = &root["vision_config"];',
+        ),
+    )
+    reviewed(
+        "target attention indexing",
+        "d5139da6759789f104fa48e0996a78aa2023d90e660de27241cbf30c0eb4676b",
+        fragment(native, "constexpr int heads", "__device__ __forceinline__ float scaled"),
+        native[native.index("__host__ __device__ constexpr int ceildiv") :],
+        (CUDA / "native_long.cuh").read_text(),
+        prefill,
+    )
+    reviewed(
+        "window snapshots, replay, worker",
+        "6c002baba1bceb4c453473ce587662f6aa4158f1619422d26a18166394ab0df7",
+        fragment(engine, "void transfer_window(", '#include "vision.cuh"'),
+        fragment(engine, "bool branch =", "vector<int> ids(n);"),
+        fragment(engine, "int t = min<long>(", "if (top.size())"),
+        *worker_kv(),
+    )
+    reviewed(
+        "DFlash cache, taps, attention",
+        "8b15e14ad4600f56613d4d59720d0b675769ca600853174d0d419e48c5eafc91",
+        draft,
+        (CUDA / "draft_rank.cuh").read_text(),
+        fragment((CUDA / "draft.cuh").read_text(), "void commit_taps(", "for (int j = 0; j < t - 1; j++)"),
+        fragment(engine, "if (ff && record_features", 'if (getenv("TRACE"))'),
+        (CUDA / "attention.cu").read_text(),
+        (ROOT / "scripts/prepare_cuda.sh").read_text(),
+    )
+    # Offline model runs bind the build recipe's upstream revision. When
+    # local FlashAttention sources are available, check the actual headers too.
+    fa = ROOT / os.environ.get("FA_DIR", "fa")
+    if fa.exists() or "FA_DIR" in os.environ:
+        src = fa / "csrc/flash_attn/src"
+        reviewed(
+            "FlashAttention mask",
+            "9535e22148088678e107781bf8d174cf674a557152ff029acc2d912afc7ece2b",
+            (src / "mask.h").read_text(),
+        )
+        reviewed(
+            "FlashAttention forward",
+            "31d5aeb6cf52bd5173ca2c41059f2c536fa4928708ef84585e3d5de06f201d50",
+            (src / "flash_fwd_kernel.h").read_text(),
+        )
+    else:
+        print("DFlash assumes the pinned FlashAttention headers (no local checkout)")
