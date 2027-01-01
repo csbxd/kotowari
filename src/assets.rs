@@ -18,8 +18,8 @@ const H: usize = 6656;
 const FF: usize = 19968;
 const LAYERS: usize = 52;
 
-/// Bind the entire native reference to the publisher's BF16 release. This is
-/// intentionally separate from the header-only checks at service startup.
+/// Bind the entire checkpoint to the publisher's BF16 release. The service
+/// runs this before the header-only checks in `prepare`.
 pub fn verify_checkpoint(model: &Path) -> Result<Value> {
     const REVISION: &str = "3e1508a670e83a619ee9b7d932455bfc4b752ede";
     const DIGEST: &str = "e78663de494014c0e985e81746fa8dbb6fe43227af3e3a91bda5abd53d1372dd";
