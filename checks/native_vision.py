@@ -17,6 +17,12 @@ import numpy as np
 
 from checks.paths import MODEL
 
+# Coder393 BF16 SHA256SUMS. The pinned vision config fixes the 16 heads.
+CHECKPOINT_HASHES = {
+    "config.json": "7e438b19163a4b1a620e2f54e87512bb799abd24f662555d1047ce395746cf3e",
+    "processor_config.json": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
+    "model.safetensors.index.json": "4f2dfe74a36e18dc6ce8f2a45e9c44eb4bd513d689a37c0c17c0385add651780",
+}
 SOURCE_HASHES = {
     "modeling_muse_glimmer": "2dd688c837bb0ec1f2dd968edaf440953d15b3121e58b1b097c6d78bbdc65399",
     "image_processing_muse_glimmer": "827b93a32e8a4b3c80c35395cc261f798a3af3b17665116b0b30d40906a960a9",
@@ -399,10 +405,12 @@ def compare_field(reference, actual, name, shape):
             return {"exact": False, "error": f"{side} missing or incorrect length", "expected_bytes": size}
         arrays.append(np.memmap(path, mode="r", dtype=dtype))
     count = invalid = 0
+    worker_hash = hashlib.sha256()
     maximum = 0.0
     detail = {}
     for start in range(0, math.prod(shape), 1 << 20):
         a, b = (x[start : start + (1 << 20)] for x in arrays)
+        worker_hash.update(b)
         different = a != b
         count += int(different.sum())
         if dtype == "<i4":
@@ -425,6 +433,7 @@ def compare_field(reference, actual, name, shape):
             delta = np.abs(x[valid].astype(np.float64) - y[valid])
             maximum = max(maximum, float(delta.max()))
     return {
+        "actual_sha256": worker_hash.hexdigest(),
         "exact": count == invalid == 0,
         "different": count,
         "nonfinite_pairs": invalid,
@@ -562,7 +571,8 @@ def main():
         parser.error("--actual must be a separate worker trace")
     if args.preprocessor and len(args.images) != 1:
         parser.error("--preprocessor requires one source image")
-    manifest = json.loads((args.reference / "manifest.json").read_bytes())
+    reference_bytes = (args.reference / "manifest.json").read_bytes()
+    manifest = json.loads(reference_bytes)
     [[t, h, w]] = manifest["image_grid_thw"]
     shapes = layout(h, w, preprocess_only=manifest["preprocess_only"])
     if (
@@ -591,19 +601,30 @@ def main():
         ):
             parser.error("worker grid or patch input differs from capture")
     if args.replay:
-        replay = json.loads((args.replay / "manifest.json").read_bytes())
+        replay_bytes = (args.replay / "manifest.json").read_bytes()
+        replay = json.loads(replay_bytes)
         hashes = replay.pop("replay_sha256")
         reductions = replay.pop("reduction_checks", {})
-        if manifest["preprocess_only"] or {**replay, "replay_sha256": None} != manifest or not hashes:
+        if (
+            manifest["preprocess_only"]
+            or {**replay, "replay_sha256": None} != manifest
+            or not isinstance(hashes, dict)
+            or hashes.keys() != shapes.keys()
+        ):
             parser.error("incompatible replay manifest")
-        for name in shapes:
-            if digest(args.actual / name) != hashes[name]:
-                parser.error(f"replay input differs from actual {name}")
     if result is None:
         result = compare(args.reference, args.actual, shapes, args.replay)
+    result["reference_manifest_sha256"] = hashlib.sha256(reference_bytes).hexdigest()
+    result["eager_head_batch"] = manifest.get("eager_head_batch")
+    result["head_batch_scope"] = manifest.get("head_batch_scope")
     if inputs.is_file():
         result["preprocessor"] = worker["preprocessor"]
     if args.replay:
+        result["replay_manifest_sha256"] = hashlib.sha256(replay_bytes).hexdigest()
+        for name, row in result["fields"].items():
+            for item in (row, row["same_operands"]):
+                if "actual_sha256" not in item or item["actual_sha256"] != hashes[name]:
+                    parser.error(f"replay input differs from actual {name}")
         local = result["local_divergences"]
         result["reduction_checks"] = reductions
         result["unexplained_local"] = [

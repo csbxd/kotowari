@@ -123,6 +123,97 @@ class NativeVisionTest(unittest.TestCase):
         )
         self.assertEqual((dest / "features.f32").read_bytes(), rows)
 
+    def test_native16_binds_both_manifests_and_worker_tensors(self):
+        from checks.audit import vision
+        from checks.native_vision import (
+            CHECKPOINT_HASHES,
+            SOURCE_HASHES,
+            VERSIONS,
+            digest,
+            main,
+            write_json,
+        )
+
+        shapes = layout(2, 2)
+        for name, dims in shapes.items():
+            data = bytes(int(np.prod(dims)) * (2 if name.endswith(".bf16") else 4))
+            for folder in (self.ref, self.actual, self.local):
+                (folder / name).write_bytes(data)
+        hashes = {name: digest(self.actual / name) for name in shapes}
+        paths = (self.ref / "manifest.json", self.local / "manifest.json")
+        out = self.root / "report.json"
+        argv = [
+            "test",
+            "--reference",
+            self.ref,
+            "--actual",
+            self.actual,
+            "--replay",
+            self.local,
+            "--report",
+            out,
+        ]
+
+        def run(**policy):
+            direct = (
+                dict(
+                    shapes=shapes,
+                    versions=VERSIONS,
+                    implementation_sha256=SOURCE_HASHES,
+                    checkpoint_sha256=CHECKPOINT_HASHES,
+                    source_sha256=hashes["patches.bf16"],
+                    image_grid_thw=[[1, 2, 2]],
+                    image_tokens=1,
+                    attention="eager",
+                    device="cuda:0",
+                    preprocess_only=False,
+                    replay_sha256=None,
+                )
+                | policy
+            )
+            write_json(paths[0], direct)
+            write_json(paths[1], {**direct, "replay_sha256": hashes, "reduction_checks": {}})
+            with patch("sys.argv", list(map(str, argv))), patch("builtins.print"):
+                self.assertEqual(main(), 0)
+            return json.loads(out.read_bytes())
+
+        report = run()
+        self.assertEqual(vision(report, native16=paths)["native_heads"], 16)
+        for key in (
+            "reference_manifest_sha256",
+            "replay_manifest_sha256",
+            "eager_head_batch",
+            "head_batch_scope",
+            "local_divergences",
+        ):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                vision({k: v for k, v in report.items() if k != key}, native16=paths)
+        row = report["fields"]["layer.49.output.bf16"]
+        for item in (row, row["same_operands"]):
+            with patch.dict(item, actual_sha256="f" * 64), self.assertRaises(ValueError):
+                vision(report, native16=paths)
+        for path in paths:
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.assertRaises(ValueError):
+                vision(report, native16=paths)
+            path.write_bytes(original)
+        other = run(checkpoint_sha256={**CHECKPOINT_HASHES, "config.json": "0" * 64})
+        with self.assertRaises(ValueError):
+            vision(other, native16=paths)
+        split = run(eager_head_batch=4, head_batch_scope="full_attention")
+        self.assertEqual(split["eager_head_batch"], 4)
+        self.assertEqual(split["head_batch_scope"], "full_attention")
+        with self.assertRaises(ValueError):
+            vision(split, native16=paths)
+        with self.assertRaises(ValueError):
+            vision({**split, "eager_head_batch": None, "head_batch_scope": None}, native16=paths)
+        with (self.actual / "features.f32").open("r+b") as f:
+            f.write(b"\x01")
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            run()
+        self.assertEqual(error.exception.code, 2)
+
     def test_rust_image(self):
         image = self.root / "source.png"
         patches = bytes(4 * 1176 * 2)

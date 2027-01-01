@@ -6,7 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .compare_traces import VOCAB, read_manifest, require, sha
+from .compare_traces import MEDIA, VOCAB, read_manifest, require, sha
+from .native_text_coverage import check_digest
 
 
 def nll(scores, ids):
@@ -16,6 +17,12 @@ def nll(scores, ids):
 
 
 def statistics(name, ids, a, b):
+    ids = np.asarray(ids)
+    require(
+        ids.ndim == 1 and ids.size > 0 and ids.dtype.kind in "iu" and ids.min() >= 0 and ids.max() < VOCAB,
+        "Invalid token IDs",
+    )
+    a, b = np.asarray(a, dtype="<f8"), np.asarray(b, dtype="<f8")
     require(a.shape == b.shape == (len(ids), VOCAB), "Incompatible score rows")
     require(np.isfinite(a).all() and np.isfinite(b).all(), "Nonfinite logits")
     norms = np.sqrt((a * a).sum(1) * (b * b).sum(1))
@@ -49,6 +56,7 @@ def statistics(name, ids, a, b):
 
 
 def compare_native(oracle, merged):
+    require(not (oracle / "logits.bf16").samefile(merged / "logits.bf16"), "Same logits file")
     left, right = read_manifest(oracle), read_manifest(merged)
     for field in (
         "input_ids",
@@ -62,7 +70,18 @@ def compare_native(oracle, merged):
         require(left.get(field) == right.get(field), f"Incompatible {field}")
     rows = left["logits_rows"]
     ids = left["input_ids"]
-    require(0 < rows <= len(ids) and right["first_logit_position"] == len(ids) - rows, "Bad logits range")
+    require(sha(np.asarray(ids, dtype="<i4").tobytes()) == left["sha256_prompt"], "Wrong token digest")
+    if left["sp"]:
+        check_digest(left.get("sha256_directions"))
+    for kind, token in MEDIA.items():
+        if token in ids:
+            check_digest(left.get("sha256_" + kind))
+    require(
+        type(rows) is int
+        and (rows == len(ids) if len(ids) <= 128 else 1 <= rows <= 128)
+        and right["first_logit_position"] == len(ids) - rows,
+        "Bad logits range",
+    )
 
     def scores(root, manifest):
         key = "logits.bf16"
@@ -102,24 +121,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", nargs="?")
     parser.add_argument("engine", nargs="?", default="out")
-    parser.add_argument("--native", type=Path)
-    parser.add_argument("--merged", type=Path)
+    parser.add_argument("--native", action="append", type=Path, default=[])
+    parser.add_argument("--merged", action="append", type=Path, default=[])
     args = parser.parse_args()
     if args.native or args.merged:
-        if not args.native or not args.merged or args.baseline:
-            parser.error("Use both --native DIR and --merged DIR on their own")
-        print(json.dumps(compare_native(args.native, args.merged), allow_nan=False))
+        if len(args.native) != 1 or len(args.merged) != 1 or args.baseline is not None:
+            parser.error("Use --native DIR and --merged DIR exactly once on their own")
+        print(json.dumps(compare_native(args.native[0], args.merged[0]), allow_nan=False))
         return
     if not args.baseline:
         parser.error("Supply a raw baseline suffix or --native DIR --merged DIR")
 
     def load(path):
-        return np.fromfile(path, dtype="<f4").reshape(-1, VOCAB).astype("<f8")
+        return np.frombuffer(path.read_bytes(), dtype="<f4").reshape(-1, VOCAB).astype("<f8")
 
     for name in ("code", "reason", "zh"):
         prefix = f"tests/{name}."
-        ids = np.fromfile(prefix + "bin", dtype="<i4")
-        row = statistics(name, ids, load(prefix + args.engine), load(prefix + args.baseline))
+        engine, baseline = Path(prefix + args.engine), Path(prefix + args.baseline)
+        require(not engine.samefile(baseline), "Same logits file")
+        ids = np.frombuffer(Path(prefix + "bin").read_bytes(), dtype="<i4")
+        row = statistics(name, ids, load(engine), load(baseline))
         print(json.dumps(row, allow_nan=False))
 
 
