@@ -100,6 +100,14 @@ class View:
     def permute(self, *axes):
         return self.record(("permute", axes), tuple(self.shape[i] for i in axes))
 
+    def transpose(self, first, second):
+        axes = list(range(len(self.shape)))
+        axes[first], axes[second] = axes[second], axes[first]
+        return self.permute(*axes)
+
+    def contiguous(self):
+        return self.record(("contiguous", self.shape), self.shape)
+
     def unsqueeze(self, dim):
         return self.record(("insert", dim), self.shape[:dim] + (1,) + self.shape[dim:])
 

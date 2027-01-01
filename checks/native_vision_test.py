@@ -6,11 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
 from checks.native_vision import (
+    ATTENTION_REPLAY,
     Trace,
     compare,
     compare_field,
@@ -33,6 +35,13 @@ class NativeVisionTest(unittest.TestCase):
         self.local = self.root / "local"
         for directory in (self.ref, self.actual, self.local):
             directory.mkdir()
+
+    def use_cpu_blas(self):
+        # Tiny BF16 GEMMs may be unsupported by the host's oneDNN backend.
+        import torch
+
+        self.addCleanup(setattr, torch.backends.mkldnn, "enabled", torch.backends.mkldnn.enabled)
+        torch.backends.mkldnn.enabled = False
 
     def test_grid_and_shapes(self):
         shapes = layout(12, 36)
@@ -87,7 +96,7 @@ class NativeVisionTest(unittest.TestCase):
         fields = {k: dict(exact, same_operands=exact.copy()) for k in layout(2, 2)}
         key = "layer.3.attention.bf16"
         fields[key] = dict(changed, same_operands=changed)
-        check = {"method": "query_tiles_and_softmax_tree", "exact": True, "different": 0}
+        check = {"method": ATTENTION_REPLAY, "exact": True, "different": 0}
         report = {
             "fields": fields,
             "preprocess_only": False,
@@ -100,11 +109,19 @@ class NativeVisionTest(unittest.TestCase):
             "unexplained_local": [],
         }
         self.assertEqual(vision(report)["reproduced"], 1)
+        for old in (
+            "query_tiles_and_softmax_tree",
+            "native_softmax_and_full_or_tiled_pv",
+            "q256_native_softmax_and_full_or_tiled_pv",
+        ):
+            with self.subTest(method=old), self.assertRaises(ValueError):
+                vision({**report, "reduction_checks": {key: {**check, "method": old}}})
         for altered in [
             {"fields": {key: fields[key]}},
             {"local_divergences": []},
             {"unexplained_local": [key]},
             {"reduction_checks": {key: {**check, "method": "unverified"}}},
+            {"reduction_checks": {key: {**check, "different": 1}}},
             {"fields": {**fields, key: {**fields[key], "nonfinite_pairs": 1}}},
             {"fields": {**fields, key: {**fields[key], "error": "missing"}}},
         ]:
@@ -229,19 +246,94 @@ class NativeVisionTest(unittest.TestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("transformers"), "requires checks/requirements-native.txt"
     )
-    def test_reduction_tree(self):
+    def test_perception_tree(self):
         import torch
 
-        from checks.native_vision_reduction import block_sum, perception_sum
+        from checks.native_vision_reduction import perception_sum
 
-        # Exact integer sums over complete rows, including partial warp tails.
-        for width in (1, 29, 32, 54, 512, 1024, 2049, 6656):
-            rows = (torch.arange(width * 6).view(2, 3, -1) % 8).float()
-            for threads in (32, 512, 1024):
-                self.assertTrue(torch.equal(block_sum(rows, threads), rows.sum(-1, keepdim=True)))
         for count in (1, 2, 3, 4, 7, 8, 12, 16, 108):
             rows = (torch.arange(count * 6656).view(count, -1) % 8).float()
             self.assertTrue(torch.equal(perception_sum(rows), rows.sum(-1, keepdim=True)))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("transformers"), "requires checks/requirements-native.txt"
+    )
+    def test_attention_control_shapes(self):
+        import torch
+
+        from checks.native_vision_reduction import tiled_attention
+
+        # Meta dispatch observes the real strides of every call without a
+        # multi-GiB allocation. The numeric checks below use CPU tensors.
+        module = SimpleNamespace(num_heads=16, head_dim=96, scaling=96**-0.5)
+        functional = torch.nn.functional
+        for n, m, starts in (
+            (1024, 1024, [0]),
+            (3072, 3072, [0]),
+            (3076, 256, [*range(0, 3072, 256), 2820]),
+            (3080, 256, [*range(0, 3072, 256), 2824]),
+            (3088, 256, [*range(0, 3072, 256), 2832]),
+            (9900, 256, [*range(0, 9728, 256), 9644]),
+            (16380, 256, [*range(0, 16128, 256), 16124]),
+            (16384, 256, list(range(0, 16384, 256))),
+        ):
+            qkv = [torch.empty(n, 1536, dtype=torch.bfloat16, device="meta") for _ in range(3)]
+            with (
+                patch.object(torch, "bmm", wraps=torch.bmm) as product,
+                patch.object(functional, "softmax", wraps=functional.softmax) as normalize,
+            ):
+                output = tiled_attention(module, qkv, [0, n])
+            self.assertEqual(output.shape, (n, 1536))
+            *qk, pv = product.call_args_list
+            self.assertEqual(len(qk), len(starts))
+            for call, j in zip(qk, starts, strict=True):
+                x, y = call.args
+                scores = call.kwargs["out"]
+                self.assertEqual(x.storage_offset(), j * 1536)
+                self.assertEqual(x.shape, (16, m, 96))
+                self.assertEqual(y.shape, (16, 96, n))
+                self.assertEqual(scores.shape, (16, m, n))
+                self.assertEqual(scores.stride(), (m * n, n, 1))
+                self.assertTrue(all(z.dtype == torch.bfloat16 for z in (x, y, scores)))
+            self.assertEqual(normalize.call_count, len(starts))
+            for call in normalize.call_args_list:
+                (x,) = call.args
+                self.assertEqual((x.shape, x.dtype), ((16, m, n), torch.bfloat16))
+                self.assertEqual(call.kwargs, {"dim": -1, "dtype": torch.float32})
+            # Require one complete native PV. Neither an alternate output
+            # stride nor a per-tile GEMM can serve as a second candidate.
+            p, v = pv.args
+            self.assertFalse(pv.kwargs)
+            self.assertEqual(p.shape, (16, n, n))
+            self.assertEqual(p.stride(), (n * n, n, 1))
+            self.assertEqual(v.shape, (16, n, 96))
+            self.assertEqual(v.stride(), (96, 1536, 1))
+            self.assertEqual((p.dtype, v.dtype), (torch.bfloat16, torch.bfloat16))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("transformers"), "requires checks/requirements-native.txt"
+    )
+    def test_attention_tail_keeps_entire_key_domain(self):
+        import torch
+
+        from checks.native_vision_reduction import tiled_attention
+
+        self.use_cpu_blas()
+        module = SimpleNamespace(num_heads=1, head_dim=2, scaling=2**-0.5)
+        for n in (3076, 3080):
+            q = torch.ones(n, 2, dtype=torch.bfloat16)
+            cycle = torch.arange(n) % 11
+            q[:, 1] = cycle
+            k, v = torch.full_like(q, -1000), torch.zeros_like(q)
+            k[0], k[-1, 0], k[-1, 1] = 0.5, 7, 0
+            v[0, 0], v[-1, 1] = 3, -2
+            scores = (q[:11] @ k.T) * module.scaling
+            expected = torch.softmax(scores, -1, dtype=torch.float32).to(q.dtype) @ v
+            output = tiled_attention(module, [q, k, v], [0, n])
+            self.assertTrue(torch.equal(output.view(torch.int16), expected[cycle].view(torch.int16)))
+        for bounds in ([1, n], [0, n - 1], [0, 4, 4, n]):
+            with self.assertRaises(ValueError):
+                tiled_attention(module, [q, k, v], bounds)
 
     @unittest.skipUnless(
         importlib.util.find_spec("transformers"), "requires checks/requirements-native.txt"
@@ -253,6 +345,7 @@ class NativeVisionTest(unittest.TestCase):
 
         from checks.native_vision_reduction import tiled_attention, witnesses
 
+        self.use_cpu_blas()
         config = muse.MuseGlimmerConfig(
             dtype=torch.bfloat16,
             text_config={
@@ -338,6 +431,10 @@ class NativeVisionTest(unittest.TestCase):
                 (self.local / "layer.0.attention.bf16").read_bytes(),
                 (self.actual / "layer.0.attention.bf16").read_bytes(),
             )
+            key = "layer.0.attention.bf16"
+            check = witnesses(loaded, grid, self.actual, shapes, [key])[key]
+            self.assertGreater(check["different"], 0)
+            self.assertFalse(reproduced_reduction(key, check))
             self.assertEqual(
                 (self.local / "layer.1.output.bf16").read_bytes(),
                 (self.actual / "layer.1.output.bf16").read_bytes(),

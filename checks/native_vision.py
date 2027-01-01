@@ -28,6 +28,7 @@ SOURCE_HASHES = {
     "image_processing_muse_glimmer": "827b93a32e8a4b3c80c35395cc261f798a3af3b17665116b0b30d40906a960a9",
 }
 VERSIONS = {"transformers": "5.19.0", "torch": "2.16.0", "torchvision": "0.29.2", "pillow": "13.0.0"}
+ATTENTION_REPLAY = "q256_native_softmax_and_full_pv"
 
 
 def digest(path):
@@ -199,11 +200,13 @@ def reproduced_reduction(name, check):
     }
     method = methods.get(name)
     if name.startswith("layer.") and name.endswith(".attention.bf16"):
-        method = "query_tiles_and_softmax_tree"
+        # Archived controls could use tiled PV or a different softmax tree.
+        method = ATTENTION_REPLAY
     return (
         method is not None
         and check.get("method") == method
         and check.get("exact") is True
+        and type(check.get("different")) is int
         and check.get("different") == 0
     )
 
@@ -314,6 +317,7 @@ def capture(args):
             output = args.out / path.stem
             output.mkdir(parents=True, exist_ok=False)
             write = Trace(output, shapes, args.replay)
+            reductions = {}
             if args.preprocess_only:
                 write("patches", batch.pixel_values.bfloat16())
             else:
@@ -327,6 +331,12 @@ def capture(args):
                         write,
                         getattr(args, "head_batch", None),
                     )
+                    if args.replay and write.differences and not write.pending:
+                        from .native_vision_reduction import witnesses
+
+                        reductions = witnesses(
+                            model, grid.to(args.device), args.replay, shapes, write.differences
+                        )
                 if torch.device(args.device).type == "cuda":
                     from .native_vision_blas import libraries, require_native_blas
 
@@ -353,11 +363,7 @@ def capture(args):
                 manifest["eager_head_batch"] = args.head_batch
                 manifest["head_batch_scope"] = "full_attention"
             if args.replay:
-                from .native_vision_reduction import witnesses
-
-                manifest["reduction_checks"] = witnesses(
-                    model, grid.to(args.device), args.replay, shapes, write.differences
-                )
+                manifest["reduction_checks"] = reductions
             write_json(output / "manifest.json", manifest)
             print(
                 json.dumps(

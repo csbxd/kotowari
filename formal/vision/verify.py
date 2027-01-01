@@ -15,6 +15,7 @@ from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import attention
 import packing
 import payload
 import upstream
@@ -46,7 +47,7 @@ def reviewed(media, vision, ops):
     # The digests are drift detectors, not evidence of semantic equality.
     check(
         sha256(vision.encode()).hexdigest(),
-        "cfd04d115764c1479c0b062dfb58aa76a9ae5f8ee3e9e992b455787fa6ead391",
+        "72deb7c42a2121541fde7eb22f4b314e38ac75ad81e4f9e0771d822e582bea86",
         "review vision.cuh",
     )
     check(
@@ -105,11 +106,19 @@ def layer_modes(model):
 
 
 def host(tmp, source, cases, interpolation, error=None):
-    # Only the CUDA launch syntax is replaced in the query loop.
-    tiles = span(source, "for (int j = 0; j < n; j += 128)", "\n}")
+    # Keep production plan construction, guards, run call and destructor.
+    # The host replaces device pointers with symbolic BF16 offsets.
+    plan = span(source, "struct TiledPv {", "// Tile only the queries")
+    plan = change(plan, "const B *v, const B *p, B *out", "int v, int p, int out")
+    banks = span(source, "auto upload = [&](int i)", "        if (!i) {\n            dense(")
+    banks += "        consume(i, b, weight(0), weight(1));\n"
+    banks += span(source, "CHECK(cudaEventRecord(finished[b], stream))", "    vector<uint16_t> result(")
+    constants = ("constexpr int DENSE_KEYS =", "constexpr int QUERY_TILE =")
+    tiles = "\n".join(span(source, name, "\n") for name in constants)
+    tiles += "\n" + span(source, "int m = n", "\n}")
     tiles, count = re.subn(
-        r"(softmax<[^>]+>)<<<([^,]+), (\d+), 0, r.s>>>\(prob, n\);",
-        r"\1(\2, \3, rows, n, launched);",
+        r"(softmax<[^>]+>)<<<([^,]+), (\d+), 0, r\.s>>>\(prob, n(, packs)?\);",
+        r"\1(\2, \3, active, launched, n\4);",
         tiles,
     )
     check(count, 4, "softmax launches")
@@ -124,6 +133,8 @@ def host(tmp, source, cases, interpolation, error=None):
         "order": span(source, "int n = h * w, cells", "// At chunk"),
         "dispatch": span(source, "if (groups[i].full)", "VTRACE(tensor"),
         "tiles": tiles,
+        "tiled": plan,
+        "banks": banks,
     }
     for label, code in snippets.items():
         (tmp / (label + ".inc")).write_text(code)
@@ -297,32 +308,59 @@ def shuffle(vision, mutant=False):
     )
 
 
-def kernel_indices(vision):
+def softmax_indices(vision, mutant=False):
     # Pick any physical lane and loop iteration in the score row. Recover
     # both from the destination, including the cells masked by i >= n.
-    src = span(vision, "__global__ void softmax", "\n}")
+    bound = "__launch_bounds__(Threads == 1024 ? 1024 : 128) void softmax"
+    src = span(vision, bound, "\n}")
     row, lane = match(src, r"int row = (.*?), lane = (.*?);")
     read, write = re.findall(r"int i = (.*?);", src)
     check(read, write, "score and probability address")
     block, tid, j = z.Ints("block thread item")
-    for threads, width, items in ((32, 128, 64), (1024, 1024, 16)):
+    check(match(vision, r"int packs = (\d+)\) \{"), "0", "default softmax grouping")
+    packed, scalar = match(read, r"j / 4 < packs \? (.*) : (.*)")
+    shapes = [(32, 128, n, 0) for n in (16, 32, 64)] + [(1024, 1024, 16, p) for p in (0, 2, 3, 4)]
+    for threads, width, items, packs in shapes:
+        if mutant and packs != 3:
+            continue
         env = {"blockIdx.x": block, "threadIdx.x": tid, "blockDim.x": width, "Threads": threads}
         r = integer(row, **env)
-        key = integer(read, **env, j=j, lane=integer(lane, **env))
-        flat = r * threads + key % threads
+        env.update(j=j, lane=integer(lane, **env))
+        key = z.If(j / 4 < packs, integer(packed, **env), integer(scalar, **env))
+        # Every packed group preserves its contiguous 4096-key interval.
+        grouped = key < 4096 * packs
+        flat = r * threads + z.If(grouped, key / 4 % threads, key % threads)
+        item = z.If(grouped, key / 4096 * 4 + key % 4, key / threads)
         prove(
-            f"softmax {threads} threads: invert row and key",
-            z.And(0 <= block, block < 2048, 0 <= tid, tid < width, 0 <= j, j < items),
+            "repeated softmax keys" if mutant else f"softmax {threads} lanes, {items} items, {packs} groups",
+            z.And(0 <= block, block < 16 * 3072, 0 <= tid, tid < width, 0 <= j, j < items),
             z.And(
                 r == block * (width // threads) + tid / threads,
-                0 <= key,
-                key < threads * items,
-                flat / width == block,
-                flat % width == tid,
-                key / threads == j,
+                0 <= key, key < threads * items,
+                flat / width == block, flat % width == tid, item == j,
+                key == z.If(j < 4 * packs, j / 4 * 4096 + 4 * tid + j % 4, j * threads + tid % threads),
             ),
+            mutant,
         )
+
+
+def probability_mask(vision, mutant=None):
+    src = span(vision, "void softmax(", "\n}")
+    read = match(src, r"v\[j\] = i (<=?) n \? bf\(float\(p\[i\]\).*? : -INFINITY;")
+    write = match(src, r"if \(i (<=?) n\)\s+p\[i\] = B\(v\[j\] / sum\);")
+    n, key = z.Ints("n key")
+    bound = {"<": key < n, "<=": key <= n}
+    prove(
+        mutant or "exact softmax read/write domain without padding",
+        z.And(4 <= n, n <= 16384, n % 4 == 0, 0 <= key, key < 16384),
+        z.And(bound[read] == (key < n), bound[write] == (key < n)),
+        bool(mutant),
+    )
+
+
+def rope_indices(vision):
     # In one patch, all 768 pairs occupy distinct columns of the 16 heads.
+    block, tid, j = z.Ints("block thread item")
     src = span(vision, "__global__ void rotate", "\n}")
     col, address = match(src, r"int j = (.*?), a = (.*?);")
     pair = tid + 256 * j
@@ -406,7 +444,10 @@ def main():
     normalize(media, trees)
     patches(media)
     shuffle(vision)
-    kernel_indices(vision)
+    softmax_indices(vision)
+    probability_mask(vision)
+    rope_indices(vision)
+    attention.verify(ROOT, model, vision, integer, prove, args.mutations)
     arithmetic.run(model, vision, ops, args.mutations)
     interpolation = upstream.interpolation(trees, model)
     cases = upstream.grids(trees, model)
@@ -417,6 +458,15 @@ def main():
             payload.rust(tmp, slot, media)
         host(tmp, vision, cases, interpolation)
         if args.mutations:
+            check(vision.count("* 4 + j % 4 : j * Threads"), 2, "softmax load/store mutation sites")
+            softmax_indices(vision.replace("* 4 + j % 4 : j * Threads", "* 4 : j * Threads"), True)
+            probability_mask(
+                change(vision, "i < n ? bf(float(p[i])", "i <= n ? bf(float(p[i])"), "read past score row"
+            )
+            probability_mask(
+                change(vision, "if (i < n)\n            p[i]", "if (i <= n)\n            p[i]"),
+                "write past score row",
+            )
             payload.staging(change(slot, "*j == i)", "*j != i)"), integer, prove, "wrong staged index")
             renumbered = change(
                 slot,
@@ -458,6 +508,23 @@ def main():
                     "attention domain",
                 ),
                 ("softmax<32, 16>", "softmax<32, 8>", "softmax coverage"),
+                ("n <= 9 * 1024", "n < 9 * 1024", "softmax group"),
+                ("n * 4 < 48 * 1024 - 128", "n * 4 <= 48 * 1024 - 128", "softmax group"),
+                ("n <= DENSE_KEYS ? n", "n < DENSE_KEYS ? n", "QK domain"),
+                ("min(next, n - m)", "next", "QK domain"),
+                ("pv.run(r, v, prob, out + j * D)", "pv.run(r, v, prob, out + next * D)",
+                 "overlap destination"),
+                ("matrix(n, n, n, n * n)", "matrix(n, n, n, m * n)", "Lt reference descriptors"),
+                ("matrix(HD, n, HD, n * HD)", "matrix(HD, n, D, HD)", "Lt reference descriptors"),
+                ("matrix(n, m, n, n * m)", "matrix(n, m, n, n * n)", "Lt execution descriptors"),
+                ("matrix(HD, m, D, HD)", "matrix(HD, m, HD, m * HD)", "Lt execution descriptors"),
+                ("algo = result.algo;", "algo = {};", "Lt split query"),
+                ("AlgoCheck(lt, op, value, prob", "AlgoCheck(lt, op, prob, value", "Lt execution descriptors"),
+                ("v, value, p, prob", "v, prob, p, value", "Lt execution descriptors"),
+                ("v, value, p, prob", "p, value, v, prob", "Lt source"),
+                ("r.wbuf + 2 * BANK, LT_BYTES", "r.wbuf + BANK, LT_BYTES", "Lt workspace"),
+                ("r.link, finished[b], 0", "r.link, finished[1 - b], 0", "wait for previous bank use"),
+                ("stream, copied[b], 0", "stream, copied[1 - b], 0", "wait for weight upload"),
                 ("32.f / h - .5f", "32.f / w - .5f", "half-pixel coordinates"),
                 ("max(n, min(packed, FULL_ROWS))", "n", "linear shape"),
                 ("min(MLP_TILE, remaining - MLP_TILE / 2)", "MLP_TILE", "short bias shape"),

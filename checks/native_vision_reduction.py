@@ -1,7 +1,7 @@
 """Exact same-operand reduction checks for the vision replay.
 
-These diagnostics never run in the unmodified native capture. They change one
-reduction schedule at a time and require equality over the entire BF16 result.
+These diagnostics never run in the unmodified native capture. Each stage has
+one fixed control and must match over the entire BF16 result.
 """
 
 import itertools
@@ -9,21 +9,14 @@ import itertools
 import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer as muse
 
+from .native_vision import ATTENTION_REPLAY
+
 
 def tree(values):
     while values.shape[-1] > 1:
         lo, hi = values.chunk(2, dim=-1)
         values = lo + hi
     return values
-
-
-def block_sum(x, threads):
-    """Sum the last dimension in strided thread order, then two XOR trees."""
-    terms = torch.nn.functional.pad(x, (0, -x.shape[-1] % threads)).unflatten(-1, (-1, threads))
-    partial = terms[..., 0, :]
-    for i in range(1, terms.shape[-2]):
-        partial = partial + terms[..., i, :]
-    return tree(tree(partial.unflatten(-1, (-1, 32))).squeeze(-1))
 
 
 def perception_sum(x):
@@ -39,20 +32,39 @@ def perception_sum(x):
 
 
 def tiled_attention(module, qkv, bounds):
-    # Change the query tile and the FP32 softmax sum order. Each query
-    # retains its complete key domain, BF16 scores and normalized BF16 weights.
+    """Replay the worker's QK tiles, then run one native PV per key domain.
+
+    The worker reuses the full-shape Lt algorithm on query tiles. This control
+    actually forms the full BF16 probability matrix, including unaligned
+    lengths. A mismatch stays unresolved. Never retry a different PV shape.
+    """
     heads = module.num_heads
     q, k, v = [x.reshape(-1, heads, module.head_dim).transpose(0, 1) for x in qkv]
-    outputs = []
+    if (
+        not bounds
+        or bounds[0] != 0
+        or bounds[-1] != q.size(1)
+        or any(a >= b for a, b in itertools.pairwise(bounds))
+    ):
+        raise ValueError("invalid attention boundaries")
+    output = torch.empty_like(q)
     for a, b in itertools.pairwise(bounds):
+        n = b - a
         key, value = k[:, a:b], v[:, a:b]
-        for query in q[:, a:b].split(128, dim=1):
-            scores = (query @ key.transpose(1, 2)) * module.scaling
-            logits = scores.float()
-            exps = torch.exp(logits - logits.amax(-1, keepdim=True))
-            probs = (exps / block_sum(exps, 32 if b - a <= 2048 else 1024)).to(q.dtype)
-            outputs.append((probs @ value).transpose(0, 1).flatten(1))
-    return torch.cat(outputs)
+        m = n if n <= 3072 else 256
+        # At most 8 GiB in an offline replay with an actual local difference.
+        full = q.new_empty((heads, n, n))
+        scores = q.new_empty((heads, m, n))
+        # Anchor the last tile at b. Its recomputed rows replace the overlap.
+        for offset in range(0, n, m):
+            j = min(offset, n - m)
+            rows = slice(a + j, a + j + m)
+            torch.bmm(q[:, rows], key.transpose(1, 2), out=scores)
+            scaled = scores * module.scaling
+            probs = torch.nn.functional.softmax(scaled, dim=-1, dtype=torch.float32)
+            full[:, j : j + m] = probs.to(q.dtype)
+        output[:, a:b] = torch.bmm(full, value)
+    return output.transpose(0, 1).flatten(1)
 
 
 def witnesses(model, grid, actual, shapes, differences):
@@ -94,7 +106,7 @@ def witnesses(model, grid, actual, shapes, differences):
             qkv = [read(f"layer.{i}.{name}") for name in "qkv"]
             full = tower.config.layer_types[i] == "full_attention"
             bounds = [0, len(qkv[0])] if full else read("windows", index=True).tolist()
-            return "query_tiles_and_softmax_tree", tiled_attention(tower.layers[i].attn, qkv, bounds)
+            return ATTENTION_REPLAY, tiled_attention(tower.layers[i].attn, qkv, bounds)
         return None
 
     results = {}

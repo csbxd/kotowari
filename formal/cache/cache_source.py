@@ -70,6 +70,8 @@ HOST_BITS, HOST_DIM = numbers(
 )
 VISION_BITS = numbers(vision, r"constexpr size_t LT_BYTES = 1 << (\d+);")
 VISION_DIM = numbers(vision, r"constexpr int D = (\d+),")
+VISION_DENSE = numbers(vision, r"constexpr int DENSE_KEYS = (\d+);")
+VISION_TILE = numbers(vision, r"constexpr int QUERY_TILE = (\d+);")
 NORM_CELLS = numbers(vision, r"rows <= min\(cells, (\d+)\)")
 HOST_FULL = 4 * ((1 << HOST_BITS) // (4 * HOST_DIM * 4) + 1)
 VISION_FULL = 4 * ((1 << VISION_BITS) // (4 * VISION_DIM * 4) + 1)
@@ -107,11 +109,12 @@ def verify_engine(source):
     )
     reviewed(
         "vision scratch and BF16 media transfer",
-        "9e240ce5c753c7e08223472bf6dcab25493ef693c53ec488707303635a801c27",
+        "2feb32f7cd6a6d17f344295904ab2433f4aa7b8deeafdb8cb5c3f2cc08a4049d",
         fragment(source, "struct Media {", "vector<Media> media;"),
         fragment(source, "for (auto &m : media)", 'TRACE_PREFILL(write(r.s, r.id, -1, "embed"'),
         fragment(vision, "constexpr int D =", "struct Group"),
         fragment(vision, "void normalize(", "// ATen dispatches"),
+        fragment(vision, "constexpr int QUERY_TILE =", "#ifdef KOTOWARI_TRACE"),
         fragment(vision, "vector<uint16_t> encode(", "    vector<int> order, windows;"),
         fragment(vision, "    REQ(chunk >= 4096);", "    angles<<<"),
         fragment(vision, "            shuffle<<<", "    return result;"),

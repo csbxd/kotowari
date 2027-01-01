@@ -79,6 +79,14 @@ Linux x86-64 上的 PyTorch 2.16.0+cu132 明确依赖 `nvidia-cublas==13.4.3.11`
 
 使用相同版本的库，独立运行 [CUDA 视觉塔](../cuda/vision.cuh) 对照 `code.png`、`circle.jpg`、`label.webp` 和将 `code.png` 缩放到 112×84 像素的 48 补丁样本。四张图片各 463 个张量均逐位一致。该结论仅覆盖这四张图片的视觉路径。最大网格另行使用完整 16 头的原生参考。
 
+## 视觉注意力的分块
+
+窗口和较小的全局层在键数不超过 3,072 时直接使用原厂矩阵形状。16 个头的 BF16 分数最多占 288 MiB，复用文本投影已分配的工作区。更长的序列每批 256 个查询，总能看到全部键。最后一批从结尾向前取满 256 行，在同一流内覆盖可能重复计算的查询。大图的最大分数缓冲为 128 MiB。两条路径都不新增设备分配。
+
+softmax 使用 FP32 计算。超过寄存器路径容量时，按固定版本 ATen 的向量化方式将连续四项交给同一线程。使用全局存储的长行只对完整的 4,096 键分组采用该方式，剩余键按标量分配。归一化后才窄化为 BF16。
+
+长行计算 PV 时，先用原厂完整矩阵的描述符让 cuBLASLt 返回算法对象，再用实际 256 行查询布局校验该对象。保留原始的 16 个头、完整键数和 BF16 输入输出。点积用 FP32 累加，禁止将 K 拆分做并行归约。只有形状描述采用整张矩阵的规模，不分配整张分数。Lt 工作区上限为 1 MiB，位于两个权重缓冲区之后。各长度在固定的两张目标显卡及指定 cuBLASLt 版本下使用，分派和空间上限见[视觉证明](formal-vision.md)。
+
 ## 首个分歧和重放
 
 如果首次比较返回 1，先查 `first_divergence`。网格或窗口不符时应先核对预处理和排列。若网格与窗口相同且两套完整轨迹齐全，则可对每个边界用相同操作数重算。
@@ -94,7 +102,7 @@ Linux x86-64 上的 PyTorch 2.16.0+cu132 明确依赖 `nvidia-cublas==13.4.3.11`
 
 - `strict_bit_exact` 仅表示首次逐位比较。每个字段报告不同元素个数、首个坐标与原始位型、非有限值和最大有限绝对差。正负零也按位区分。形状、字节数、非有限值和缺失项都会阻止通过。
 - `same_operands` 对应相同输入上的重算。`inherited_count` 是固定输入后差异消失的张量数。`local_divergences` 列出固定输入后仍有差异的边界。
-- [规约诊断](../checks/native_vision_reduction.py) 在相同操作数上检查四项位置插值求和、查询分块与 FP32 softmax 求和树、感知 RMS 的四路累加和规约树。仅在**整个输出张量**逐位相同时记录 `reduction_checks.*.exact=true`。无对应诊断或仍有差异的边界保留在 `unexplained_local`。偏置转型、线性投影和 LayerNorm 的差异均不自动归因于规约。
+- [规约诊断](../checks/native_vision_reduction.py) 在相同操作数上检查四项位置插值求和、注意力的查询分块、感知 RMS 的四路累加和规约树。注意力对照直接调用原生 FP32 softmax，按真实写入顺序覆盖尾部。分块 Lt 的独立控制使用整张原生 PV，在最大网格上最多另需 8 GiB 的离线概率缓冲。仅在**整个输出张量**逐位相同时记录 `reduction_checks.*.exact=true`。无对应诊断或仍有差异的边界保留在 `unexplained_local`。偏置转型、线性投影和 LayerNorm 的差异均不自动归因于规约。
 - `status=bit_exact` 表示逐位相同。`reproduced_by_reduction` 表示本样本的局部差异都能以这些规约方式复现，具体实现和其他样本仍需核查。`unresolved` 表示存在待解释差异。退出码 0 要求首次比较及所选重放均逐位相同。有差异时仍返回 1。数值大小、余弦相似度和回答内容均不作为通过条件。
 
 ## 最大网格与显存
@@ -110,15 +118,16 @@ refenv/bin/python -m checks.native_vision --device cuda:0 --managed \
     --out validation/max-hf tests/max.png
 refenv/bin/python -m checks.native_vision --reference validation/max-hf/max \
     --actual validation/max-worker --worker build/kotowari-trace \
-    --preprocessor target/release/kotowari --report validation/max-direct.json tests/max.png || test "$?" = 1
+    --preprocessor target/release/kotowari --report validation/max-direct.json tests/max.png
 refenv/bin/python -m checks.native_vision --device cuda:0 --managed \
     --out validation/max-replay --replay validation/max-worker tests/max.png
 refenv/bin/python -m checks.native_vision --reference validation/max-hf/max \
     --actual validation/max-worker --replay validation/max-replay/max \
-    --report validation/max-paired.json || test "$?" = 1
-refenv/bin/python -m checks.audit --vision validation/max-paired.json
+    --report validation/max-paired.json
+refenv/bin/python -m checks.audit --vision-native16 validation/max-paired.json \
+    validation/max-hf/max/manifest.json validation/max-replay/max/manifest.json
 ```
 
-直接比较会保留所有位差。最后一步要求 463 个记录点完整、结果有限、重放对照与声明一致、每个局部差异都有相同输入上的逐位重现。缺失记录、错误的方法标签和未解释差异都会令检查失败。归因成立也不会把首次比较改成逐位相同。
+此固定样本已实现 463 个观测点的直接逐位复现。上面的两个比较均要求退出码为零。若以后出现差异，按前面的首个分歧流程单独调查。最后一步要求 463 个记录点完整、结果有限、重放对照与声明一致、每个局部差异都有相同输入上的逐位重现。缺失记录、错误的方法标签和未解释差异都会令检查失败。归因成立也不会把首次比较改成逐位相同。
 
 另可传 `--head-batch 4` 替换 `--managed` 进行独立诊断。该选项只对全局层分头，窗口层保持 16 头。每头仍保留全部可见键。最大网格的两种参考运行中，463 份文件全部摘要相同。早期试验若连窗口层也分组，第零层就会出现 8,095 项差异。对同一组 Q、K、V 检查得出，原始 16 头结果与工作进程完全一致，分成 4 头只影响 PV，QK 和概率位型均未变化。批次数改变时仍须核查规约树。

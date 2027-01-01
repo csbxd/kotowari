@@ -3,6 +3,73 @@
 #define CHECK(x) (x)
 #define REQ(x) require(bool(x), "vision RPC")
 #define VTRACE(...) ((void)0)
+
+// Run the upload loop between the real event calls. Use maximal groups
+// and track the most recently recorded generation of each reusable event.
+static void weight_banks() {
+    enum Phase { Free, Uploading, Ready, Active, Consumed, Finished };
+    struct {
+        int owner = -1;
+        Phase phase = Free;
+    } bank[2];
+    struct {
+        int host;
+        int size = BANK;
+        vector<int> offset = {0, BANK - 1};
+    } groups[53];
+    for (int i = 0; i < 53; ++i)
+        groups[i].host = i;
+    struct {
+        int s = 0, link = 1, wbuf = 37;
+    } r;
+    int stream = r.s, copied[2] = {2, 3}, finished[2] = {4, 5};
+    int writes = 0, reads = 0;
+    constexpr int cudaMemcpyHostToDevice = 6;
+    auto cudaStreamWaitEvent = [&](int s, int event, int) {
+        if (s == r.link) {
+            int b = writes % 2;
+            require(writes >= 2 && event == finished[b] && bank[b].owner == writes - 2 &&
+                        bank[b].phase == Finished,
+                    "wait for previous bank use");
+            bank[b].phase = Free;
+        } else {
+            int b = reads % 2;
+            require(s == stream && event == copied[b] && bank[b].owner == reads && bank[b].phase == Ready,
+                    "wait for weight upload");
+            bank[b].phase = Active;
+        }
+    };
+    auto cudaMemcpyAsync = [&](int dst, int src, int bytes, int kind, int s) {
+        int b = writes % 2;
+        require(s == r.link && kind == cudaMemcpyHostToDevice && src == writes && bank[b].phase == Free &&
+                    bytes == 2 * BANK && dst == r.wbuf + b * BANK,
+                "bank upload domain");
+        bank[b] = {writes, Uploading};
+    };
+    auto cudaEventRecord = [&](int event, int s) {
+        if (s == r.link) {
+            int b = writes % 2;
+            require(event == copied[b] && bank[b].phase == Uploading, "upload event");
+            bank[b].phase = Ready;
+            ++writes;
+        } else {
+            int b = reads % 2;
+            require(s == stream && event == finished[b] && bank[b].phase == Consumed, "weight use event");
+            bank[b].phase = Finished;
+            ++reads;
+        }
+    };
+    auto consume = [&](int i, int b, int first, int last) {
+        require(i == reads && b == i % 2 && bank[b].owner == i && bank[b].phase == Active &&
+                    first == r.wbuf + b * BANK && last == first + BANK - 1,
+                "weight bank view");
+        bank[b].phase = Consumed;
+    };
+#include "banks.inc"
+    require(writes == 53 && reads == 53, "vision weight group count");
+    cout << "COVER 53 upload and use intervals, 51 reuse fences\n";
+}
+
 static void packed_grid(int patches, int total) {
     constexpr int H = 6656, start = 7, gap = 1 << 26;
     const int height = 2, width = patches / 2;

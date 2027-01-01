@@ -188,6 +188,23 @@ def run(model, cuda, ops, mutations):
     i, j = z.FPs("i j", ieee.B)
     ieee.prove("BF16 residual via FP32", ieee.narrow(ieee.widen(i) + ieee.widen(j)) == i + j)
     ieee.prove("BF16 transport", ieee.narrow(ieee.widen(i)) == i)
+    # Out-of-range register slots never reach the probability matrix.
+    # Check that even their contribution to the row reductions is neutral.
+    peak, partial = z.FPs("peak partial", ieee.F)
+    neg, zero = z.fpMinusInfinity(ieee.F), ieee.f(0)
+    exp = z.Function("exp32", ieee.F, ieee.F)
+    mass = exp(neg - peak)
+    valid = z.And(
+        z.Not(z.fpIsNaN(peak)), z.Not(z.fpIsInf(peak)), exp(neg) == zero,
+        z.Not(z.fpIsNaN(partial)), z.Not(z.fpIsNegative(partial)),
+    )
+    ieee.prove(
+        "inactive register slots leave the vision maximum and sum unchanged",
+        z.Implies(
+            valid,
+            z.And(z.fpMax(neg, peak) == peak, mass == zero, partial + mass == partial),
+        ),
+    )
     check(compare(model, cuda, ops), set(), "arithmetic graph")
     print("MATCH position, axial RoPE, BF16 scaled QK, FP32 softmax cuts, residuals, RMS terms and transport")
     if mutations:

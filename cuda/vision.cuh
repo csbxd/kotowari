@@ -142,13 +142,14 @@ __global__ void rotate(B *out, const B *trig) {
 // Q @ K^T and multiplication by the Python scalar 96**-0.5 each produce
 // BF16. Softmax runs in FP32 and only its normalized output is narrowed.
 // One warp per short row follows ATen's persistent-softmax summation order.
-template <int Threads, int Items> __global__ void softmax(B *scores, int n) {
+template <int Threads, int Items>
+__global__ __launch_bounds__(Threads == 1024 ? 1024 : 128) void softmax(B *scores, int n, int packs = 0) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / Threads, lane = threadIdx.x % Threads;
     B *p = scores + row * n;
     float v[Items], mx = -INFINITY;
 #pragma unroll
     for (int j = 0; j < Items; j++) {
-        int i = j * Threads + lane;
+        int i = j / 4 < packs ? (j / 4 * Threads + lane) * 4 + j % 4 : j * Threads + lane;
         v[j] = i < n ? bf(float(p[i]) * .10206207261596575f) : -INFINITY;
         mx = fmaxf(mx, v[j]);
     }
@@ -172,7 +173,7 @@ template <int Threads, int Items> __global__ void softmax(B *scores, int n) {
     sum = Threads == 32 ? warpsum(sum) : bsum(sum);
 #pragma unroll
     for (int j = 0; j < Items; j++) {
-        int i = j * Threads + lane;
+        int i = j / 4 < packs ? (j / 4 * Threads + lane) * 4 + j % 4 : j * Threads + lane;
         if (i < n)
             p[i] = B(v[j] / sum);
     }
@@ -275,15 +276,103 @@ void dense(Rank &r, const B *x, const B *w, B *out, int rows, int n, int k, cons
     BL(cublasLtMatrixLayoutDestroy(a));
     BL(cublasLtMatmulDescDestroy(op));
 }
+constexpr int QUERY_TILE = 256;
+
+// Ask Lt for the complete eager PV shape, then check that exact algorithm
+// on the query tile. The two full layouts describe shapes only. Neither
+// the full scores nor a second output are allocated.
+struct TiledPv {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t value = nullptr, prob = nullptr, output = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    TiledPv() = default;
+    TiledPv(const TiledPv &) = delete;
+    TiledPv &operator=(const TiledPv &) = delete;
+
+    static cublasLtMatrixLayout_t matrix(int rows, int cols, int ld, int64_t stride) {
+        cublasLtMatrixLayout_t layout;
+        constexpr int batch = D / HD;
+        BL(cublasLtMatrixLayoutCreate(&layout, CUDA_R_16BF, rows, cols, ld));
+        BL(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+        BL(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride,
+                                            sizeof(stride)));
+        return layout;
+    }
+
+    void prepare(int n, int m) {
+        BL(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        value = matrix(HD, n, D, HD);
+        auto full_prob = matrix(n, n, n, n * n);
+        auto full_output = matrix(HD, n, HD, n * HD);
+        cublasLtMatmulPreference_t pref;
+        BL(cublasLtMatmulPreferenceCreate(&pref));
+        constexpr uint32_t schemes = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        BL(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &LT_BYTES,
+                                                sizeof(LT_BYTES)));
+        BL(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &schemes,
+                                                sizeof(schemes)));
+        cublasLtMatmulHeuristicResult_t result{};
+        int count;
+        BL(cublasLtMatmulAlgoGetHeuristic(lt, op, value, full_prob, full_output, full_output, pref, 1,
+                                         &result, &count));
+        BL(cublasLtMatmulPreferenceDestroy(pref));
+        BL(cublasLtMatrixLayoutDestroy(full_output));
+        BL(cublasLtMatrixLayoutDestroy(full_prob));
+        REQ(count == 1 && result.state == CUBLAS_STATUS_SUCCESS);
+        algo = result.algo;
+        prob = matrix(n, m, n, n * m);
+        output = matrix(HD, m, D, HD);
+        int splits;
+        size_t written;
+        BL(cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splits, sizeof(splits),
+                                                &written));
+        REQ(written == sizeof(splits) && splits <= 1);
+        BL(cublasLtMatmulAlgoCheck(lt, op, value, prob, output, output, &algo, &result));
+        REQ(result.state == CUBLAS_STATUS_SUCCESS && result.workspaceSize <= LT_BYTES);
+    }
+
+    void run(Rank &r, const B *v, const B *p, B *out) const {
+        float one = 1, zero = 0;
+        BL(cublasLtMatmul(lt, op, &one, v, value, p, prob, &zero, out, output, out, output, &algo,
+                          r.wbuf + 2 * BANK, LT_BYTES, r.s));
+    }
+
+    ~TiledPv() {
+        if (!op)
+            return;
+        if (output)
+            BL(cublasLtMatrixLayoutDestroy(output));
+        if (prob)
+            BL(cublasLtMatrixLayoutDestroy(prob));
+        if (value)
+            BL(cublasLtMatrixLayoutDestroy(value));
+        BL(cublasLtMatmulDescDestroy(op));
+    }
+};
+
 // Tile only the queries. Each normalization sees the entire key domain.
+constexpr int DENSE_KEYS = 3072;
+static_assert(QUERY_TILE * MAXN <= DENSE_KEYS * DENSE_KEYS);
+static_assert(size_t(16) * DENSE_KEYS * DENSE_KEYS * sizeof(B) <= size_t(4096) * 2 * F * sizeof(float));
 void attend(Rank &r, B *q, B *k, B *v, B *out, int n) {
     float one = 1, zero = 0;
     B *prob = (B *)r.p;
-    for (int j = 0; j < n; j += 128) {
-        int m = min(n - j, 128);
+    // All windows and small global matrices fit in the existing projection
+    // scratch. Use the native shape there, including the last partial window.
+    int m = n <= DENSE_KEYS ? n : QUERY_TILE;
+    TiledPv pv;
+    if (n > DENSE_KEYS)
+        pv.prepare(n, m);
+    // ATen's register path is lane-strided. The shared path groups all
+    // float4 loads, the global path only complete groups of 4096 keys.
+    int packs = n <= 9 * 1024 ? 0 : (n * 4 < 48 * 1024 - 128 ? (n + 4095) / 4096 : n / 4096);
+    // Anchor the final tile to the last query. Recomputed rows are
+    // independent and overwritten on the same stream with a full-width GEMM.
+    for (int next = 0; next < n; next += m) {
+        int j = min(next, n - m);
         BL(cublasGemmStridedBatchedEx(r.handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, HD, &one, k, CUDA_R_16BF, D,
-                                      HD, q + j * D, CUDA_R_16BF, D, HD, &zero, prob, CUDA_R_16BF, n, n * m,
-                                      16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                                      HD, q + j * D, CUDA_R_16BF, D, HD, &zero, prob, CUDA_R_16BF, n,
+                                      n * m, 16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         if (n <= 512)
             softmax<32, 16><<<4 * m, 128, 0, r.s>>>(prob, n);
         else if (n <= 1024)
@@ -291,7 +380,11 @@ void attend(Rank &r, B *q, B *k, B *v, B *out, int n) {
         else if (n <= 2048)
             softmax<32, 64><<<4 * m, 128, 0, r.s>>>(prob, n);
         else
-            softmax<1024, MAXN / 1024><<<16 * m, 1024, 0, r.s>>>(prob, n);
+            softmax<1024, MAXN / 1024><<<16 * m, 1024, 0, r.s>>>(prob, n, packs);
+        if (pv.op) {
+            pv.run(r, v, prob, out + j * D);
+            continue;
+        }
         BL(cublasGemmStridedBatchedEx(r.handle, CUBLAS_OP_N, CUBLAS_OP_N, HD, m, n, &one, v, CUDA_R_16BF, D,
                                       HD, prob, CUDA_R_16BF, n, n * m, &zero, out + j * D, CUDA_R_16BF, D, HD,
                                       16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
@@ -362,7 +455,7 @@ vector<uint16_t> encode(int h, int w, int packed = 0) {
     REQ(chunk >= 4096);
     static_assert(sizeof(B) == sizeof(uint16_t) && sizeof(int) == 2 * sizeof(B));
     static_assert(MAXN * (D + HD + 2) <= 4096 * H && MAXN / 4 <= 4096);
-    static_assert(MLP_TILE * M <= 2 * 4096 * H && 16 * 128 * MAXN <= 2 * 4096 * H);
+    static_assert(MLP_TILE * M <= 2 * 4096 * H);
     if (!packed)
         packed = n;
     REQ(packed >= n && packed % 4 == 0 && packed <= 4 * 1048576);

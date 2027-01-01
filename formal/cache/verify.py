@@ -45,8 +45,10 @@ from cache_source import (
     VALUE_LIMIT,
     VALUE_ROWS,
     VALUE_STEP,
+    VISION_DENSE,
     VISION_DIM,
     VISION_FULL,
+    VISION_TILE,
     WIDTH,
     WORKSPACE,
     A,
@@ -778,6 +780,17 @@ def shared_buffers():
     )
     # During a vision RPC, permutation indices occupy two BF16 slots each.
     # The final RMS writes x only after the last read of the permutation.
+    # The projection buffer is idle throughout each attention call. The
+    # per-row addressing and overlapping last tile are checked in formal/vision.
+    keys = z.Int("vision_keys")
+    check(
+        "dense and tiled vision scores fit the text projection buffer",
+        [*STEP, chunk >= 4096, between(keys, 4, 16385), keys % 4 == 0],
+        z.And(
+            16 * VISION_DENSE * VISION_DENSE * 2 <= capacity * 4,
+            16 * VISION_TILE * keys * 2 <= capacity * 4,
+        ),
+    )
     patches, total = z.Ints("vision_patches packed")
     cells = patches / 4
     linear = large(patches, small(total, VISION_FULL))
