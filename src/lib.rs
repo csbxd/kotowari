@@ -65,6 +65,7 @@ pub struct Config {
 
 pub mod assets;
 pub mod channels;
+pub mod http;
 pub mod media;
 pub mod render;
 pub mod request;
