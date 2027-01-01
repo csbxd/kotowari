@@ -38,6 +38,11 @@ TILE_LIMIT, TILE_NEAR, TILE_FAR = numbers(native, r"int tile = past \+ t <= (\d+
 STAT_ROWS, STAT_STEP, VALUE_ROWS, VALUE_STEP = numbers(
     prefill, r"int StatsRows = (\d+), StatsStep = (\d+), ValueRows = (\d+), ValueStep = (\d+);"
 )
+VALUE_LIMIT, VALUE_FAR_ROWS, VALUE_FAR_STEP = numbers(
+    prefill,
+    r"if \(segments <= (\d+)\)\s*dispatch<Output, ValueRows, ValueStep>\([^;]+;\s*"
+    r"else\s*dispatch<Output, (\d+), (\d+)>\(",
+)
 CHUNK, CAP = numbers(engine, r"REQ\(chunk >= 128 && chunk <= (\d+) && cap > 0 && cap <= (\d+)\);")
 H, F, A, G, V, RING = numbers(
     ops, r"int H = (\d+), F = (\d+), A = (\d+), G = (\d+), V = (\d+), RING = (\d+);"
@@ -74,6 +79,17 @@ def reviewed(label, expected, *sections):
     digest = sha256("\n".join(sections).encode()).hexdigest()
     if digest != expected:
         raise ValueError(f"review {label} against the KV model before accepting source changes ({digest})")
+
+
+def check_packed_loads(source):
+    # Bind the inverse-address lemma to all three actual ldmatrix sites.
+    loads = re.findall(r"load16<([^>]+)>\(([^;]+)\);", source)
+    if loads != [
+        ("false, true", "sm + warp * heads * dim + d * 16, dim"),
+        ("false, true", "buf + t * 16 * dim + d * 16, dim"),
+        ("true, true", "buf + (Step + t * 16) * dim + j * 16, dim"),
+    ]:
+        raise ValueError("review packed Q/K/V load sites")
 
 
 def verify_engine(source):
@@ -160,6 +176,13 @@ def verify_sources():
     if (CHUNK, CAP, RING, DK, DW, HISTORY) != (12288, 1048576, 2064, 512, 16, 2047):
         raise ValueError("review cache shape or position bounds")
     verify_engine(engine)
+    check_packed_loads(prefill)
+    try:
+        check_packed_loads(prefill.replace("load16<false, true>(sm", "load16<false, false>(sm"))
+    except ValueError:
+        print("source guard rejected unpacked Q load")
+    else:
+        raise RuntimeError("undetected unpacked Q load")
     try:
         verify_engine(engine.replace("at = offset % RING", "at = (offset + 1) % RING"))
     except ValueError:
@@ -200,7 +223,7 @@ def verify_sources():
     )
     reviewed(
         "target attention indexing",
-        "08f3b7ff53ab7d2b3652323c577764bc543f6ca51475959f7744a5c42db452ec",
+        "441e79a59c4856b17e914e3367b22c7025a565f1cb57d92a5c4ae843eb5a0a64",
         fragment(native, "constexpr int heads", "__device__ __forceinline__ float scaled"),
         native[native.index("__host__ __device__ constexpr int ceildiv") :],
         long_kernel,

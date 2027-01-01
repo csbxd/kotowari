@@ -10,7 +10,7 @@ from oracle import scalar
 
 # The PTX fragment interpretation is shared with fused.py. This additional
 # digest binds the reviewed warp loops, member ordering, and launch sequence.
-DIGEST = "dc3b60d8b781aba940a4aa9a0b1ef86d5a03a8688c0a2e79054749f1edea3bde"
+DIGEST = "36e6d57f6b65cd35305d87892a2262c843715aa16ea65df7e5489b78b78f6525"
 
 
 def bind(source, long_path, folder, extract):
@@ -22,9 +22,24 @@ def bind(source, long_path, folder, extract):
         "lane": r"for \(int j = 0; j < 4; \+\+j\) \{\n                int i = j % 2;.*?\n            }",
         "scale": r"x = scaled\(B\(x\)\);",
         "panel": r"template <int Rows, int Keys, bool Values,.*?\n}",
+        "q_load": r"query\[d\] = load16<[^;]+;",
+        "k_load": r"Matrix16 b = load16<[^;]+?\(buf \+ t \*[^;]+;",
+        "v_load": r"Matrix16 b = load16<[^;]+?\(buf \+ \(Step[^;]+;",
+        "q_stage": r"panel<Rows, Rows, [^;]+;",
+        "kv_stage": r"panel<Rows, Step, [^;]+?\(sm, k,[^;]+;",
+        "prefetch": r"panel<Rows, Step, [^;]+?\(sm \+ [^;]+;",
+        "cur": r"int cur = [^;]+;",
+        "buffer": r"auto \*buf = [^;]+;",
     }
     for name, pattern in slices.items():
         (folder / f"replay_{name}.inc").write_text(extract(source, pattern))
+    # Keep the production dispatch condition, dimensions and call order.
+    # Only the CUDA launch brackets of the three merges are removed.
+    run = extract(source, r"inline void run\(.*?\n}")
+    run, count = re.subn(r"<<<.*?>>>", "", run)
+    if count != 3:
+        raise ValueError("unexpected prefill merge sequence")
+    (folder / "replay_run.inc").write_text(run)
     (folder / "replay_address.inc").write_text(
         extract(
             long_path,
@@ -51,6 +66,17 @@ def expected(facts):
                 facts[f"replay{end}.{dest} {expr}"] += 1
                 if end == 64:
                     facts[f"full.{dest} {expr}"] += 1
+                if name == "p":
+                    # The far PV path recomputes the same probabilities with
+                    # only one 16-key MMA fragment per step, instead of two.
+                    facts[f"far{end}.{dest} {expr}"] += 1
+                    if end == 64:
+                        facts[f"far_full.{dest} {expr}"] += 1
+    for count in range(1, 257):
+        pv = "pv64x32" if count <= 64 else "pv128x16"
+        calls = ("peak128x64", "merge_peak", "sum128x64", "merge_sum", pv, "merge_pv")
+        for index, call in enumerate(calls):
+            facts[f"stripes{count}.{index} {call}"] += 1
     match = re.fullmatch(r"b\(\*\(b\(dot\),#(\d+)\)\)", cuts["score"])
     if not match:
         raise ValueError("unexpected upstream scale expression")
@@ -157,6 +183,21 @@ def full_stripes():
     """Eliminating validity checks must preserve every load, score and PV tile."""
     past, count, query, split, index = z.Ints("past count query split index")
     n, end = past + count, past + query + 1
+    # run() sees ceildiv(stride, stripe) rather than the raw key count.
+    stride = (n + 15) / 16 * 16
+    segments = (stride + 4095) / 4096
+    ieee.prove(
+        "prefill 16-key alignment preserves the 64/65-stripe PV switch",
+        z.Implies(
+            z.And(1 <= n, n <= 1048576),
+            z.And(
+                segments == (n + 4095) / 4096,
+                1 <= segments,
+                segments <= 256,
+                (segments <= 64) == (n <= 262144),
+            ),
+        ),
+    )
     domain = z.And(
         past >= 8192,
         1 <= count,
@@ -175,7 +216,7 @@ def full_stripes():
         "Full stripe is history for every active query",
         z.Implies(z.And(domain, full), z.And(key < past, key < end, (split + 1) * 4096 <= n)),
     )
-    for step in (64, 32):
+    for step in (64, 32, 16):
         base = key / step * step
         tile = base + index % step / 16 * 16
         mask = z.And(z.Not(full), base + step > end, key >= end)
@@ -203,7 +244,7 @@ def warp_maps():
     )
     lane = h % 8 * 4 + k % 8 / 2
     reg = h / 8 + k % 16 / 8 * 2
-    for rows, step in ((128, 64), (64, 32)):
+    for rows, step in ((128, 64), (64, 32), (128, 16)):
         blocks = (count * 16 + rows - 1) / rows
         block = q * 16 / rows
         row_base = block * rows
@@ -245,6 +286,22 @@ def warp_maps():
             f"prefill {rows} x {step} 1..512 queries and tail warps",
             z.Implies(launched, z.And((row < count * 16) == (q < count), (stat < count * 16) == (q < count))),
         )
+        if step in (32, 16):
+            # A warp retains the same eight accumulators for the entire
+            # stripe. In both loops the contributing tiles are exactly
+            # 0..ceil(end/16)-1, in that order, including the partial tile.
+            ordinal = (base / step) * (step // 16) + t
+            ieee.prove(
+                f"prefill PV step {step} ordered MMA prefix",
+                z.Implies(
+                    domain,
+                    z.And(
+                        ordinal == k / 16,
+                        (base + 16 * t < end) == (ordinal < (end + 15) / 16),
+                        (step + t * 16 + k % 16) == step + k % step,
+                    ),
+                ),
+            )
 
         # Query and key/value panels share the eight-BF16 vector map.
         cta = 2 * rows
@@ -271,6 +328,6 @@ def warp_maps():
 
     for key in range(4096):
         expected = [(key // 16 * 16, d) for d in range(0, 128, 16)]
-        if path(64, key) != expected or path(32, key) != expected:
+        if any(path(step, key) != expected for step in (64, 32, 16)):
             raise ValueError("inconsistent QK replay schedule")
     print("COVER score-free panel loads, four-lane XOR groups and identical QK MMA order")

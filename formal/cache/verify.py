@@ -40,6 +40,9 @@ from cache_source import (
     TILE_FAR,
     TILE_LIMIT,
     TILE_NEAR,
+    VALUE_FAR_ROWS,
+    VALUE_FAR_STEP,
+    VALUE_LIMIT,
     VALUE_ROWS,
     VALUE_STEP,
     VISION_DIM,
@@ -1132,8 +1135,7 @@ def stripe_dispatch(domain, history, n, m, segments, packed):
 
 def streaming_prefill():
     # Native prefill recomputes each score for the peak, denominator and
-    # output. The first two passes share a launch shape. The third changes
-    # both query and key tiling; prove the same absolute mask for both.
+    # output. The two output launch shapes must agree on all key positions.
     h = z.Int("head")
     check(
         "global streaming dispatch thresholds",
@@ -1195,17 +1197,39 @@ def streaming_prefill():
     history = p + u
     stripe_dispatch(domain, history, n, m, segments, packed)
 
-    for mode, group, step, planes in (
-        ("peak/sum", STAT_ROWS, STAT_STEP, 1),
-        ("output", VALUE_ROWS, VALUE_STEP, 2),
+    # The query batch width is chosen by the whole input chunk. The PV
+    # dispatch uses this batch's own (16-aligned) number of key stripes.
+    short_pv = segments <= VALUE_LIMIT
+    check(
+        "streaming PV dispatch by batch endpoint",
+        domain,
+        z.And(
+            short_pv == (n <= 262144),
+            z.Implies(near, short_pv),
+            z.Implies(z.Not(short_pv), rows <= 128),
+            z.If(short_pv, VALUE_ROWS, VALUE_FAR_ROWS) == z.If(n <= 262144, 64, 128),
+            z.If(short_pv, VALUE_STEP, VALUE_FAR_STEP) == z.If(n <= 262144, 32, 16),
+        ),
+    )
+    check(
+        "dispatching PV by the whole chunk changes the first tile",
+        [*domain, p == 262016, t == 129, j == 0],
+        short_pv == near,
+        mutant=True,
+    )
+    for mode, group, step, planes, condition in (
+        ("peak/sum", STAT_ROWS, STAT_STEP, 1, True),
+        ("PV 64x32", VALUE_ROWS, VALUE_STEP, 2, short_pv),
+        ("PV 128x16", VALUE_FAR_ROWS, VALUE_FAR_STEP, 2, z.Not(short_pv)),
     ):
+        active = [*domain, condition]
         block = packed / group
         warp = packed % group / HEADS
         row = block * group + warp * HEADS
         end = p + u + row / HEADS + 1
         check(
             f"streaming {mode} heads",
-            domain,
+            active,
             z.And(
                 block < ceildiv(m, group),
                 warp < 2 * group // 32,
@@ -1220,7 +1244,7 @@ def streaming_prefill():
         first = bx * group + w * HEADS
         check(
             f"streaming {mode} tail CTA head guard",
-            [*domain, between(bx, 0, ceildiv(m, group)), between(w, 0, 2 * group // 32)],
+            [*active, between(bx, 0, ceildiv(m, group)), between(w, 0, 2 * group // 32)],
             z.And((first < m) == (first + HEADS <= m), (first + h < m) == (first < m)),
         )
         # Reconstruct the two adjacent keys of a register pair. This
@@ -1256,17 +1280,22 @@ def streaming_prefill():
         )
         check(
             f"streaming {mode} causal mask and tail",
-            domain,
+            active,
             z.And(
                 selected == visible(False),
                 z.Implies(z.And(visited, full), z.And(key + step <= n, key + step <= cutoff)),
                 z.Implies(between(k, 0, n), z.And(visited, key <= k, k < key + step)),
+                # Grouping one, two or four adjacent MMA fragments must
+                # preserve the 16-key order and the cut at each stripe.
+                tile == k / 16 * 16,
+                z.Implies(visited, z.And(key0 <= tile, tile + 16 <= key0 + STRIPE)),
             ),
         )
         if planes == 2:
+            trigger = PREFILL_START if step == VALUE_STEP else 262144
             check(
-                "streaming missing upper-key mask",
-                [*domain, p == PREFILL_START, t == PREFILL_MIN, j == 0, k == p + 1],
+                f"streaming {mode} missing upper-key mask",
+                [*active, p == trigger, t == PREFILL_MIN, j == 0, k == p + 1],
                 z.And(applies, pair < end) == visible(False),
                 mutant=True,
             )
@@ -1275,18 +1304,29 @@ def streaming_prefill():
         cursor = panel % 2
         width = planes * step
         sm_rows = max(group, 2 * width)
-        pitch = DIM if planes == 2 else DIM + 8
         check(
             f"streaming {mode} double buffer",
-            [*domain, visited],
+            [*active, visited],
             z.And(
                 (panel + 1) % 2 == 1 - cursor,
                 cursor != 1 - cursor,
                 (cursor + 1) * width <= sm_rows,
+                2 * width <= sm_rows,
+                sm_rows == 128,
+                sm_rows * DIM * 2 == 32768,
                 z.Implies(panel == 0, cursor == 0),
                 z.Implies(panel > 0, z.And(key - step >= key0, cursor == 1 - (panel - 1) % 2)),
             ),
         )
+        if planes == 2 and step == VALUE_FAR_STEP:
+            # Reusing the 32-key V offset on a 16-key panel would start
+            # reading K in the next buffer instead of V in this one.
+            check(
+                "streaming far PV reads V at the short-panel offset",
+                [*active, p == 262144, t == 64, j == 0, k == 0, visited],
+                between(cursor * width + VALUE_STEP, cursor * width + step, (cursor + 1) * width),
+                mutant=True,
+            )
         # panel() stages Q once, then K and (only in the output pass) V.
         # Copy indices count eight BF16s. Invalid source rows are zero-filled.
         for tag, count, base, bound in (("Q", group, block * group, m), ("KV", step, key, n)):
@@ -1299,15 +1339,22 @@ def streaming_prefill():
             plane = z.Int("plane")
             start = 0 if tag == "Q" else cursor * width
             dest = start + plane * count + r
+            # Invert the panel's linear producer index to find the
+            # ldmatrix lane and fragment. K and V use the same addresses
+            # relative to their own plane, including the transposed load.
+            load_lane = r % 16 + (col % 16) / LANES * 16
+            load_row = start + plane * count + r / 16 * 16 + load_lane % 16
+            load_col = col / 16 * 16 + (load_lane / 16) * LANES
             check(
                 f"streaming {mode} {tag} panel",
                 [
-                    *domain,
+                    *active,
                     visited,
                     between(index, 0, count * d),
                     between(plane, 0, 1 if tag == "Q" else planes),
                 ],
                 z.And(
+                    count * d % cta == 0,
                     index / cta < count * d // cta,
                     index / cta * cta + index % cta == index,
                     valid == (base + r < bound),
@@ -1317,13 +1364,17 @@ def streaming_prefill():
                     between(dest, 0, sm_rows),
                     (dest - start) / count == plane,
                     (dest - start) % count == r,
-                    (dest * pitch + col) % LANES == 0,
+                    between(load_lane, 0, 32),
+                    between(r / 16, 0, count // 16),
+                    between(col / 16, 0, DIM // 16),
+                    load_row == dest,
+                    load_col == col,
+                    (dest * DIM + col) % LANES == 0,
                     # Every packed tile starts on a whole 16-row boundary;
                     # its local row has the low bits used by load16.
                     (dest - r) % 16 == 0,
                     dest % 8 == r % 8,
-                    sm_rows <= 128,
-                    sm_rows * pitch * 2 == (32768 if planes == 2 else 34816),
+                    load_lane % 8 == r % 8,
                 ),
             )
 
