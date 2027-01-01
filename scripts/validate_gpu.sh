@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
+# Run on an otherwise idle pair of cards after ./build.sh. This exercises
+# the production Rust slot, not a reimplementation of its cache planner.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p validation
-# Run exclusively after preparing fixtures and PyTorch outputs.
-sha256sum build/kotowari > validation/binary.sha256
-{ echo 'SP 1 0 0 -'; head -3 checks/short.in | sed 's/\.out$/.sp.out/'; } > tests/sp.in
-./build/kotowari 1048576 8192 0 1 1 <tests/sp.in >tests/sp.ids 2>validation/sp-engine.log
-.venv/bin/python -m checks.metrics sp.torch sp.out >validation/sp.jsonl
-.venv/bin/python -m checks.metrics torch >validation/base.jsonl
-.venv/bin/python -m checks.validate_engine >validation/engine.jsonl 2>validation/worker.log &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
-while kill -0 "$pid" 2>/dev/null; do
-    nvidia-smi --query-gpu=timestamp,index,memory.used --format=csv,noheader,nounits
-    sleep .25
-done >validation/memory.csv
-wait "$pid"
-trap - EXIT
+umask 077
+mkdir -p validation tests
+target/release/kotowari verify > validation/checkpoint.json
+sha256sum build/kotowari target/release/kotowari > validation/binary.sha256
+make -j2 build/codec_test build/native_attention_test
+./build/codec_test model.idx draft.idx > validation/codec.log
+./build/native_attention_test --bench > validation/attention.log
+run_case() {
+    KOTOWARI_RUN_GPU_TESTS=1 cargo test --locked --release --lib -- \
+        --ignored --exact "$1" --nocapture --test-threads=1 \
+        > "validation/$2.log" 2>&1 || { tail -n 10 "validation/$2.log" >&2; exit 1; }
+    grep '^{"test":"' "validation/$2.log" > "validation/$2.json"
+    grep -q '"passed":true' "validation/$2.json"
+}
+run_case slot::gpu::acceptance slot
+run_case slot::step_scores::committed step_scores
+echo 'GPU worker, aliases, prefix, cancellation and sampling checks passed.'

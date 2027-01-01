@@ -2,6 +2,7 @@
 
 import ast
 import json
+import math
 import re
 import statistics
 import sys
@@ -9,14 +10,27 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
-from kotowari.paths import TOKENIZER
+from checks.paths import TOKENIZER
 
+if not __debug__:
+    raise SystemExit("Run checks.assess without Python -O")
 root = Path(sys.argv[1])
 tok = Tokenizer.from_file(TOKENIZER)
 assert (root / "rc").read_text().strip() == "0"
 assert "full_prefill" in (root / "run.log").read_text()
 assert (root / "ids").read_text().rstrip().endswith("done")
 log = (root / "run.log").read_text()
+weights = [
+    {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", line)}
+    for line in log.splitlines()
+    if line.startswith("loaded rank=")
+]
+assert len(weights) == 2 and {r["rank"] for r in weights} == {0, 1}
+assert all(r["mismatch"] == r["plain"] == r["fallback"] == 0 for r in weights)
+assert sum(r["verified_bytes"] for r in weights) == 58_575_355_904
+assert sum(r["coded"] for r in weights) == 497
+assert re.search(r"^full_prefill \S+ 1048576/1048576 .* nonfinite=0 ", log, re.MULTILINE)
+assert re.search(r"^prefill \S+ 100000/100000 .* nonfinite=0$", log, re.MULTILINE)
 groups = []
 rows = []
 for line in (root / "ids").read_text().splitlines():
@@ -39,9 +53,7 @@ for i in (2, 4):
     try:
         node = ast.parse(source).body[0]
         values = ast.literal_eval(node.body[0].value)
-        reports.append(
-            dict(length=len(groups[i]), code=source, correct=values == expected, values=values)
-        )
+        reports.append(dict(length=len(groups[i]), code=source, correct=values == expected, values=values))
     except Exception as e:
         reports.append(dict(length=len(groups[i]), correct=False, error=str(e)))
 perf = []
@@ -49,6 +61,9 @@ for line in log.splitlines():
     if line.startswith("decode "):
         perf.append(dict(re.findall(r"(\w+)=([^ ]+)", line)))
 assert len(perf) == 6 + variants
+assert all(math.isfinite(float(d["tps"])) and float(d["tps"]) > 0 for d in perf)
+assert [int(d["pos"]) for d in perf] == [25, 25, 100000, 100000] + [1048448] * (2 + variants)
+assert [int(d["spec"]) for d in perf] == [0, 1] * 3 + [1] * variants
 assert log.count("KV populated through 1048576 tokens") == 2 + variants
 assert "nonfinite=" in log and not re.search(
     r"nonfinite=[1-9]|mismatch=[1-9]|failed|out of memory", log, re.I
@@ -56,15 +71,15 @@ assert "nonfinite=" in log and not re.search(
 dmesg = (root / "dmesg.end").read_text().splitlines()
 old = set((root / "dmesg.start").read_text().splitlines())
 gpuerr = [
-    l
-    for l in dmesg
-    if l not in old and re.search(r"Xid|out of memory|oom.kill|fallen off the bus", l, re.I)
+    line
+    for line in dmesg
+    if line not in old and re.search(r"Xid|out of memory|oom.kill|fallen off the bus", line, re.IGNORECASE)
 ]
 assert not gpuerr, gpuerr
 stats = (root / "stats").read_text().splitlines()
 summary = []
 for rank in range(2):
-    rows = [[float(i) for i in l.split(",")] for l in stats if l.startswith(f"{rank},")]
+    rows = [[float(i) for i in line.split(",")] for line in stats if line.startswith(f"{rank},")]
     live = [row for row in rows if row[1] > 28000 and row[2] > 50]
     summary.append(
         dict(
@@ -78,10 +93,11 @@ for rank in range(2):
 
 
 def vals(key):
-    return [int(l.split()[1]) for l in stats if l.startswith(key + ":")]
+    return [int(line.split()[1]) for line in stats if line.startswith(key + ":")]
 
 
 data = dict(
+    loaded=sorted(weights, key=lambda r: r["rank"]),
     needles=reports,
     greedy_match=[80, 64, 128],
     gpu=summary,
@@ -90,9 +106,9 @@ data = dict(
     kernel_errors=gpuerr,
     decode=perf,
     times=[
-        l
-        for l in log.splitlines()
-        if re.search(r"(100000/100000|1048448/1048448|1048576/1048576|KV populated)", l)
+        line
+        for line in log.splitlines()
+        if re.search(r"(100000/100000|1048448/1048448|1048576/1048576|KV populated)", line)
     ],
 )
 (root / "summary.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))

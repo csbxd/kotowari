@@ -1,70 +1,234 @@
-"""Check recorded regressions. This does not establish BF16 numerical equivalence."""
+"""Recompute a strict native replay verdict and check opt-in end-to-end reports.
 
+No cosine, top-1, perplexity or tolerance is used for numerical acceptance.
+Checks are scoped to the supplied artifacts. Run from the repository root.
+"""
+
+import argparse
 import json
-import re
 from pathlib import Path
 
-root = Path("validation")
+from .compare_traces import require
+from .native_text_coverage import run as coverage
+
+RELEASE = "3e1508a670e83a619ee9b7d932455bfc4b752ede"
+MANIFEST = "e78663de494014c0e985e81746fa8dbb6fe43227af3e3a91bda5abd53d1372dd"
 
 
-def records(name):
-    return [json.loads(line) for line in (root / (name + ".jsonl")).read_text().splitlines()]
+def read(path):
+    return json.loads(path.read_bytes())
 
 
-def verify():
-    full = json.loads((root / "full/summary.json").read_text())
-    log = (root / "full/run.log").read_text()
-    assert (root / "full/rc").read_text().strip() == "0"
-    assert all(x["correct"] for x in full["needles"]) and not full["kernel_errors"]
-    assert full["greedy_match"] == [80, 64, 128]
-    assert "1048576/1048576" in log and "KV populated through 1048576" in log
-    assert not re.search(r"(fallback|nonfinite|mismatch)=[1-9]", log)
-    assert (root / "binary.sha256").read_text().split()[0] == (
-        root / "full/inputs.sha256"
-    ).read_text().split()[0]
-    # These tolerances track the previous dense reference. They do not
-    # establish that deviations are due to reduction order alone.
-    for model in ("base", "sp"):
-        rows = records(model)
-        assert sum(r["argmax_same"] for r in rows) == sum(r["positions"] for r in rows) == 134
-        assert all(abs(r["d_nll"]) < 0.01 and r["cosine"] > 0.999 for r in rows)
-    engine = records("engine")
-    turns = [r for r in engine if r["test"] == "multi_turn"]
-    assert len(turns) == 2
-    for r in turns:
-        assert r["cold_hash"] == r["hit_hash"] == r["same_hash"] and r["same_tokens"]
-        assert r["hit"]["cache_n"] > 2048 and r["max_abs"] == 0
-    samples = [r for r in engine if r["test"] == "coupled"]
-    assert sum(r["count"] for r in samples if r["temperature"] > 0) == 384
-    assert all(r["off_sha"] == r["dflash_sha"] and r["same"] for r in samples)
-    unit = {r["test"]: r for r in engine}
-    assert unit["max_image"]["tokens"] == 4096 and unit["max_image"]["finite"]
-    assert unit["media_prefix"]["bit_equal"]
-    assert (
-        unit["vision"]["stable_mean"] > 0.99 and unit["vision"]["argmax"] == unit["vision"]["ref_argmax"]
+def model(record):
+    require(
+        record["verified"] is True
+        and record["revision"] == RELEASE
+        and record["manifest_sha256"] == MANIFEST
+        and record["files"] == 23
+        and record["bytes"] == 65_126_139_792,
+        "Wrong or incomplete Coder393 BF16 checkpoint",
     )
-    answer = json.loads((root / "answer.json").read_text())
-    assert (
-        answer["argmax_same"] == answer["tokens"]
-        and answer["engine_correct"]
-        and answer["reference_correct"]
+
+
+def native(folder):
+    model(read(folder / "model.json"))
+    (baseline,) = (folder / "native").glob("*/manifest.json")
+    report = coverage(
+        argparse.Namespace(
+            native=baseline.parent,
+            merged=folder / "merged",
+            replay=folder / "replay.json",
+            tree=folder / "tree.json",
+            linear=folder / "linear.json",
+            attention=folder / "attention.json",
+            cuda=folder / "ranks/0",
+            blas_dir=Path("build/blas"),
+            require_paired=True,
+            legacy_summary=False,
+        )
     )
-    api = records("api")
-    assert [r["cached"] for r in api if r["test"] == "alias"] == [0, 391, 0, 391, 0, 0, 0]
-    assert sum(r["test"] == "queue" and r["cold_match"] for r in api) == 4
-    assert sum(r["test"] == "visual" and r["correct"] for r in api) == 6
-    assert sum(r["test"] == "effort" and r["sse_equal"] and r["answer_ok"] for r in api) == 4
-    assert any(r["test"] == "tool_round_trip" and r["followup_correct"] for r in api)
-    assert any(r["test"] == "abort" and r["cold_match"] for r in api)
-    live = records("live")
-    assert sum(r["test"] == "idle_after_image" and r["before"] == r["after"] for r in live) == 6
-    assert live[-1]["match"] and live[-1]["three_keys"]
-    if (root / "opencode.jsonl").exists():
-        assert sum(r["correct"] for r in records("opencode")) == 2
-    if (root / "service.txt").exists():
-        assert "ActiveState=active" in (root / "service.txt").read_text()
-    print("Recorded regression checks passed. Native BF16 equivalence remains unverified.")
+    require(report == read(folder / "coverage.json"), "Coverage changed since capture")
+    require(
+        report["status"] == "reproduced" and report["binding"] == "native_digest",
+        "A native trace is unresolved or missing digests",
+    )
+    require(report["same_inputs"]["unexplained"] == 0, "Unexplained same-input differences")
+    source = read(baseline)
+    if "sha256_video" in source:
+        clip = read(folder / "video.json")
+        require(
+            clip["sha256_tensors"]["normalized.bf16"] == source["sha256_video"]
+            and not clip["preprocess_only"]
+            and clip["checkpoint_sha256"]["SHA256SUMS"] == MANIFEST,
+            "Missing or incompatible recorded video features",
+        )
+    if "sha256_image" in source:
+        vision = read(folder / "vision.json")
+        require(
+            vision["strict_bit_exact"] and len(vision["fields"]) == 463,
+            "Missing or non-exact image comparison",
+        )
+        require(
+            all(item["exact"] and not item["different"] for item in vision["fields"].values()),
+            "Vision stage was not exact",
+        )
+    return dict(
+        tokens=report["tokens"],
+        sp=report["sp"],
+        logits=report["end_to_end"]["logits"],
+        same_inputs=report["same_inputs"],
+    )
+
+
+def slot(record):
+    require(record["passed"] is True and record["vocab"] == 202048, "Worker failed")
+    cases = record["cases"]
+
+    def one(name, **params):
+        (value,) = (c for c in cases if c["case"] == name and all(c[k] == v for k, v in params.items()))
+        return value
+
+    def match(a, b, *, scores_only=False):
+        require(a["tokens"] == b["tokens"], "Different generated lengths")
+        if scores_only:
+            require(
+                a["tokens"] == 0 and a["tokens_sha256"] is b["tokens_sha256"] is None,
+                "Unexpected sampling in a prefill-only case",
+            )
+        else:
+            require(a["tokens"] > 0, "Missing generated tokens")
+        for field in ("scores_sha256",) if scores_only else ("scores_sha256", "tokens_sha256"):
+            require(
+                isinstance(a[field], str) and len(a[field]) == 64 and a[field] == b[field],
+                f"{a['case']} changed {field}",
+            )
+
+    for name in ("coder393", "coder393-sp"):
+        append = one("turn_append", model=name)
+        require(append["timing"]["cache_n"] > 2048, "No cross-window hit")
+        match(append, one("turn_repeat", model=name))
+        match(append, one("turn_append_cold", model=name))
+        match(one("turn_edit", model=name), one("turn_edit_cold", model=name))
+    for name in ("plain", "salt", "key", "sp", "sp_half", "sp_zero", "plain_again"):
+        first = one(name)
+        require(first["timing"]["cache_n"] == 0, "Cache namespace leaked")
+        repeat = one(name + "_repeat")
+        require(repeat["timing"]["cache_n"] > 0, "No namespace hit")
+        match(first, repeat, scores_only=True)
+    match(one("plain"), one("plain_again"), scores_only=True)
+    match(one("plain"), one("sp_zero"), scores_only=True)
+    require(
+        len({one(k)["scores_sha256"] for k in ("plain", "sp_half", "sp")}) == 3,
+        "The projection strengths were not distinguished",
+    )
+    match(one("cancel_resume"), one("cancel_cold"))
+    for name in ("png", "jpeg"):
+        match(one(name), one(name + "_repeat"))
+    match(one("png_text_edit"), one("png_text_cold"))
+    match(one("png_swap"), one("png_swap_cold"))
+    match(one("pack64"), one("pack64_cold"), scores_only=True)
+    match(one("mixed"), one("mixed_cold"))
+    match(one("frame_edit"), one("frame_cold"))
+    match(one("frame_edit"), one("frame_repeat"))
+    require(
+        one("mixed")["scores_sha256"] != one("frame_edit")["scores_sha256"],
+        "Changing only the second frame did not affect scores",
+    )
+    for name in ("greedy", "filters", "penalties", "unbounded_k", "single"):
+        match(one(name, spec="off"), one(name, spec="dflash"))
+    return {"scenarios": len(cases), "vocabulary": record["vocab"]}
+
+
+def api(record):
+    from .harness import SECTIONS
+
+    require(set(record["selected"]) == set(SECTIONS), "Incomplete harness run")
+    required = {"ready", "after", "unauthenticated", *SECTIONS}
+    required -= {"errors", "tools"}
+    required.update({"opencode.read", "codex.read", "chat.tool", "responses.tool", "namespace.tool"})
+    require(required <= record["checks"].keys(), "Missing harness cases")
+    require(record["checks_ok"] and all(c["ok"] for c in record["checks"].values()), "Protocol failure")
+    require(
+        record["answers_ok"] and record["answers"] and all(record["answers"].values()),
+        "A model answer differed",
+    )
+    return dict(checks=len(record["checks"]), requests=len(record["requests"]))
+
+
+def step_scores(record):
+    require(
+        record["test"] == "step_scores" and record["passed"] is True and record["vocab"] == 202048,
+        "Invalid target score test",
+    )
+    cases = {c["case"]: c for c in record["cases"]}
+    expected = {
+        "plain": (2045, 8),
+        "sp": (2045, 16),
+        "sp_zero": (2045, 8),
+        "plain_again": (2045, 16),
+        "stripe": (4093, 8),
+        "split": (8189, 16),
+        "long": (65533, 8),
+        "filters": (None, 8),
+    }
+    if "million" in cases:
+        expected["million"] = (1_048_576 - 40, 8)
+        require(cases["million"]["rows"] == 40, "Incomplete maximum context")
+    require(
+        len(record["cases"]) == len(expected) and cases.keys() == expected.keys(),
+        "Missing or duplicate target score scenarios",
+    )
+    rows = 0
+    for name, (prefix, width) in expected.items():
+        case = cases[name]
+        alias = "coder393-sp" if name in ("sp", "sp_zero") else "coder393"
+        require(case["model"] == alias and case["scale"] == int(name == "sp"), "Wrong alias or scale")
+        n = case["prompt"]
+        require(n > 0 and (prefix is None or n == prefix) and case["width"] == width, "Wrong boundary")
+        seen = restarts = 0
+        for limit, count in case["blocks"]:
+            expected_limit = min(64 - (n + seen - 1) % 64, width, 40 - seen) if seen else 1
+            require(limit == expected_limit and 1 <= count <= limit, "Invalid committed score count")
+            seen += count
+            restarts += count < limit and seen < case["rows"]
+        require(5 < seen == case["rows"] <= 40 and case["restarts"] == restarts, "Missing rows")
+        require(len(bytes.fromhex(case["scores_sha256"])) == 32, "Bad target row digest")
+        rows += seen
+    require(cases["filters"]["restarts"] > 0, "No speculative rejection")
+    digest = cases["plain"]["scores_sha256"]
+    require(
+        digest == cases["sp_zero"]["scores_sha256"] == cases["plain_again"]["scores_sha256"]
+        and digest != cases["sp"]["scores_sha256"],
+        "SP contaminated the base model",
+    )
+    return {
+        "scenarios": len(cases),
+        "rows": rows,
+        "elements": rows * record["vocab"],
+        "full_context": "million" in cases,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native", action="append", type=Path, default=[])
+    parser.add_argument("--slot", type=Path)
+    parser.add_argument("--api", type=Path)
+    parser.add_argument("--step-scores", type=Path)
+    args = parser.parse_args()
+    if not (args.native or args.slot or args.api or args.step_scores):
+        parser.error("supply --native DIR, --slot FILE, --step-scores FILE or --api FILE")
+    report = {}
+    if args.native:
+        report["native"] = [native(path) for path in args.native]
+    if args.slot:
+        report["slot"] = slot(read(args.slot))
+    if args.api:
+        report["api"] = api(read(args.api))
+    if args.step_scores:
+        report["step_scores"] = step_scores(read(args.step_scores))
+    print(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
-    verify()
+    main()

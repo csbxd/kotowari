@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")/.."
 d=${1:-bench-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$(dirname "$d")"
@@ -29,7 +30,7 @@ wait $pid || rc=$?
 wait "$monitor" || :
 gpu_events > "$d/dmesg.end"
 nvidia-smi > "$d/smi.end"
-.venv/bin/python -m checks.read "$d/ids" > "$d/text"
+refenv/bin/python -m checks.read "$d/ids" > "$d/text"
 echo "$rc" > "$d/rc"
-if [ "$rc" -eq 0 ]; then .venv/bin/python -m checks.assess "$d"; fi
+if [ "$rc" -eq 0 ]; then refenv/bin/python -m checks.assess "$d"; fi
 exit "$rc"

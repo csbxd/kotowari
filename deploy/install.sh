@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+test -x build/kotowari && test -x target/release/kotowari || {
+    echo 'Build the Rust host and CUDA worker before installing.' >&2
+    exit 1
+}
 
-test -x build/kotowari
-.venv/bin/python -c 'import aiohttp, tokenizers, jinja2, numpy; from PIL import features; assert features.check("webp") and features.check("jpg")'
-
-# Direct the unit to this checkout. ExecStart paths are relative to WorkingDirectory.
-.venv/bin/python - <<'PY'
-from pathlib import Path
-
-root = str(Path.cwd())
-if any(c in root for c in "\r\n\\") or root != root.strip():
-    raise SystemExit("Use a checkout path without line breaks, backslashes or outer whitespace")
-unit = Path("deploy/kotowari.service").read_text().replace("%h/src/kotowari", root.replace("%", "%%"))
-dest = Path.home() / ".config/systemd/user/kotowari.service"
-dest.parent.mkdir(parents=True, exist_ok=True)
-dest.write_text(unit)
-PY
+# Make systemd resolve the relative executables from this checkout.
+unit_dir="$HOME/.config/systemd/user"
+mkdir -p "$unit_dir"
+tmp=$(mktemp "$unit_dir/.kotowari.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+root=$(pwd -P)
+if [[ "$root" == *$'\n'* || "$root" == *$'\r'* || "$root" == *\\* || "$root" == *' ' ]]; then
+    echo 'Choose a checkout path without a line break, backslash or trailing space.' >&2
+    exit 1
+fi
+while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == WorkingDirectory=* ]]; then
+        printf 'WorkingDirectory=%s\n' "${root//%/%%}"
+    else
+        printf '%s\n' "$line"
+    fi
+done <deploy/kotowari.service >"$tmp"
+chmod 644 "$tmp"
+mv -f -- "$tmp" "$unit_dir/kotowari.service"
 systemctl --user daemon-reload
 systemctl --user enable kotowari.service
 systemctl --user restart kotowari.service

@@ -27,7 +27,7 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import (
     MuseGlimmerConfig,
 )
 
-from kotowari.paths import MODEL
+from checks.paths import MODEL
 
 torch.set_num_threads(10)
 torch.set_float32_matmul_precision("highest")
