@@ -1,13 +1,14 @@
 # 服务指南
 
-从仓库根目录运行 `.venv/bin/python -m kotowari.server`。程序在两张卡上加载一份模型，完成工作进程自检后才开始监听。单槽按请求排队，客户端断开时，当前已提交的计算块会先结束。
+从仓库根目录运行 `./target/release/kotowari serve`。程序在两张卡上加载一份模型，完成工作进程自检后才开始监听。单槽按请求排队，客户端断开时，当前已提交的计算块会先结束。
 
 ## API
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/health` | 无鉴权的就绪检查 |
-| GET | `/v1/models` | 列出普通版与 SP 版 |
+| GET | `/v1/models` · `/v1/models/{id}` | 列出别名或查询一个模型 |
+| POST | `/v1/responses` | 全量历史重放、函数调用、内联图片和语义 SSE 事件 |
 | POST | `/v1/chat/completions` | 消息历史、图片、工具和流式回复 |
 | POST | `/v1/completions` | 纯文本或 token ID 续写 |
 | GET | `/slots` · `/props` | 本服务的排队状态和上下文配置 |
@@ -44,16 +45,46 @@ print(reply["choices"][0]["message"]["content"])
 ### 请求与输出
 
 - 聊天默认使用 `xhigh`，支持 `low`、`medium`、`high`、`xhigh`。生成预算包含思考和最终回答，`max_completion_tokens` 优先于 `max_tokens`。
-- 将 `stream` 设为 `true` 可接收 SSE。按 `delta.reasoning_content`、`delta.content` 和 `delta.tool_calls` 分别拼接。传入 `"stream_options": {"include_usage": true}` 可在结束前获取用量。
-- 支持函数工具、`tool_choice` 和工具结果回传。由客户端执行工具，将助手返回的 `tool_calls` 和相应的 `role: "tool"` 消息一起放入下一轮历史。
-- 图片使用 `image_url` 内联数据，例如 `data:image/png;base64,...`。支持 PNG、JPEG、WebP 静态图。最多 16 张，每张原图不超过 4,000 万像素，合并后每张最多 4,096 个图像 token。请求体上限 64 MiB。服务不下载外部 URL。
+- 将 `stream` 设为 `true` 可接收 SSE。Chat 从 `choices[].delta` 分别拼接 `reasoning_content`、`content` 和 `tool_calls`。Completions 从 `choices[].text` 续写。两个端点均可传入 `"stream_options": {"include_usage": true}`，在结束前的用量帧中读取 `usage.prompt_tokens_details.cached_tokens`。
+- Responses 使用具名事件。直接从 `response.completed` 或 `response.incomplete` 事件的 `response.usage.input_tokens_details.cached_tokens` 读取命中量。此端点不接受 `stream_options.include_usage`。
+- 图片解码在完整预填充前可能失败。含图或视频的流式请求会给快速错误留出 5 秒，可及时检测的无效图片会得到 HTTP 400。若预填充仍在进行，先建立 SSE 连接并保持心跳。发送响应头后发生的错误通过事件流返回，客户端应检查终止事件。
+- Chat 支持函数工具、`tool_choice` 和工具结果回传。等到 `finish_reason` 为 `tool_calls`，按索引拼接完整参数并校验后，再由客户端执行工具。将助手返回的 `tool_calls` 和相应的 `role: "tool"` 消息一起放入下一轮历史。`length` 可能伴有截断的参数，切勿把这些片段当作完整调用执行或回放。
+- 图片使用 `image_url` 内联数据，例如 `data:image/png;base64,...`。支持 PNG、JPEG、WebP 静态图。图片与视频合计最多 16 项，每张原图不超过 4,000 万像素，合并后每张最多 4,096 个图像 token。请求体上限 64 MiB。服务不下载外部 URL。
 - 支持 `temperature`、`top_p`、`top_k`、`min_p`、`seed`、`presence_penalty`、`frequency_penalty` 和 `stop`。每个请求返回一个候选，`n` 只能为 1。
-- `spec` 可选 `dflash` 或 `off`。草稿只提供候选，目标分布负责采样。`cache_prompt: false` 禁用该次前缀复用。命中量见 `usage.prompt_tokens_details.cached_tokens`。兼容边界由变体、投影强度、图像、token 序列和预填充分块共同决定。
+- `spec` 可选 `dflash` 或 `off`。草稿只提供候选，目标分布负责采样。单槽开始预填充时，`cache_prompt: false` 会清除之前的检查点，本次也不保留新的检查点。兼容边界由变体、投影强度、图像、token 序列和预填充分块共同决定。
+
+## 客户端兼容与缓存
+
+- Chat 的 `messages` 和 Responses 的 `input` 经过同一套校验、模板和分词。Responses 使用 `store: false` 并重放完整历史。可回传 `function_call` 与 `function_call_output`，通过 `call_id` 关联。流式调用请等到完整的 `response.output_item.done`，检查项目的完成状态，再决定是否执行工具。生成预算可能恰好耗尽在两个调用之间。此时顶层响应仍为 `incomplete`，已经结束的调用保留 `completed` 和完整参数，后续未结束的调用不可回放。
+- 支持本地模型生成的推理文本，不解密其他提供商的历史。加密推理选择器返回空值。托管工具、服务器保存状态、`previous_response_id`、严格 JSON Schema 解码等未实现能力会返回明确错误。普通 JSON 格式指引会进入模板，客户端仍需验证模型输出。
+- 函数参数按 JSON 保留类型和顺序。不要在两轮之间无故调整工具定义顺序，或给固定系统指令插入时间戳。服务不会通过重新排序提示来换取命中率。
+- 可用 `prompt_cache_key` 和 `cache_salt` 隔离会话。相同键不会跳过 token、图像内容、图像位置、变体或分块一致性检查。缩短历史或编辑前文会使分叉后的检查点失效。采样参数不会改变同一前缀的缓存身份。静态图重新编码后，若有效检查点覆盖整张图，服务还会按送入视觉塔的完整 BF16 补丁摘要核对。只要图像布局或实际补丁变化，就不能跨过变化位置恢复。
+- 单个插槽按序工作，最多接纳八个在途请求。超出上限返回 429 与重试提示。取消只会在安全的工作进程通信边界生效。工作进程退出时将丢弃整槽缓存后重新加载。
+- 原厂模板使用工具名称，调用 ID 用于关联返回结果。其他角色的可选 `name` 不会成为提示文本。同一批并行调用中，同名函数的完整结果若按完成顺序返回，会按调用 ID 恢复同名结果之间的顺序。不同名称的位置不变。不明确的同名结果会被拒绝。Responses 还会拒绝回放明确标为未完成的函数调用或工具输出。没有提供当前工具时，历史中的工具不能授权新调用。
+- Responses 的 `prompt_cache_options.mode` 可设为 `implicit`。这启用本地自动缓存，不承诺保留时长，不能同时设置 `cache_prompt: false`。图像上下文压缩可传 `auto` 或 `disabled`，实际保持不压缩。低分辨率图片模式、外部 URL 和不支持的输入类型会收到明确错误。
+
+## 视频帧
+
+这是 Chat 消息内容中的本地扩展。每段视频传入 1 到 600 张等尺寸的内联图片，按原始播放顺序排列。用 `fps` 指明源帧率。省略时原生处理器按 24 fps 解释。以下结构中的省略号须替换为完整 Base64 数据。
+
+```json
+{
+  "role": "user",
+  "content": [
+    {"type": "video", "video": ["data:image/png;base64,...", "data:image/png;base64,..."], "fps": 2},
+    {"type": "text", "text": "两帧之间发生了什么变化？"}
+  ]
+}
+```
+
+按发布版处理器的 2 fps 目标采样，每两个选中帧合成一组。每组最多 256 个视觉位置，还会使用时间戳和分隔符。单段采样后总像素不超过 1,244,160,000。服务按组解码，使用与静态图相同的视觉塔，批内矩阵形状分别计算。视频容器、音频和远程下载未接入。这里采用 [Transformers 5.19.0 的视频前向](native-provenance.md)，没有另加其他引擎的空间池化。
 
 ## 运行参数
 
 | 参数 | 环境变量 | 默认值 |
 |---|---|---|
+| `--model` | `KOTOWARI_MODEL_DIR` | `~/models/coder393/BF16` |
+| `--binary` | `KOTOWARI_WORKER` | `build/kotowari` |
 | `--host` | `KOTOWARI_HOST` | `127.0.0.1` |
 | `--port` | `KOTOWARI_PORT` | `8081` |
 | `--api-key-file` | `KOTOWARI_API_KEY_FILE` | `~/.config/kotowari/api.key` |
@@ -62,9 +93,11 @@ print(reply["choices"][0]["message"]["content"])
 | `--spec` | 无 | `dflash` |
 | `--width` | 无 | `8`，取值范围 2 到 16 |
 
-两种别名共用一份主模型。SP 的 51 条方向从第 1 层起应用，在 FFN 残差相加后、草稿特征取样前投影，最后一层在最终归一化前投影。第 0 层和普通版跳过投影。开启 SP 会有意改变普通版的输出分布。
+两种别名共用一份主模型。SP 的 51 条方向从第 1 层起应用，在 FFN 残差相加后、草稿特征取样前投影，最后一层在最终归一化前投影。第 0 层和普通版跳过投影。投影在 FP32 中计算，结果写回 BF16。普通版不经过投影。
 
 ## systemd 用户服务
+
+只检查单元文件时，运行 `systemd-analyze --user --generators=no --man=no verify ./deploy/kotowari.service`。此命令不安装或启动服务，也不检查权重或双卡可用性。
 
 先完成[构建和凭据配置](../README.md)，退出占用两张 GPU 的离线进程或前台服务。若使用自定义路径，参照 [server.env.example](../deploy/server.env.example) 创建 `~/.config/kotowari/server.env`。服务进程不会自动继承当前终端导出的路径。
 
@@ -74,4 +107,4 @@ systemctl --user status kotowari.service
 journalctl --user -u kotowari.service -f
 ```
 
-安装程序将当前仓库绝对路径写入用户单元，启用并重启服务。移动仓库后需要重新安装。启动要等模型加载完毕，以 `/health` 返回 HTTP 200 为准。修改配置后使用 `systemctl --user restart kotowari.service`，停止服务使用 `systemctl --user stop kotowari.service`。
+安装程序将当前仓库绝对路径写入用户单元，启用并重启服务。移动仓库后需要重新安装。每次启动先读取并验证 23 个 Coder393 发布文件，防止名称和结构相同的其他权重被误用。服务进程组限制为 32 GiB，禁用交换空间。单元使用 `Type=exec`，状态变为 `active` 时模型可能仍在加载。就绪以 `/health` 返回 HTTP 200 为准。修改配置后使用 `systemctl --user restart kotowari.service`，停止服务使用 `systemctl --user stop kotowari.service`。
