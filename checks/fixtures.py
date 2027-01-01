@@ -1,12 +1,14 @@
 """Synthetic OCR and VQA fixtures without user data."""
 
 import base64
+import json
+import struct
+import subprocess
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from kotowari.protocol import Renderer
-from kotowari.slot import MODELS
+from .native_vision import process_image
 
 
 def make():
@@ -32,14 +34,16 @@ def make():
     )
     im.save(folder / "label.webp", lossless=True)
     Image.new("RGB", (1792, 1792), "#ac3716").save(folder / "max.png")
-    req = visual()
-    prompt, _, _ = Renderer().prepare(req, True, 1.0, "dflash")
-    prompt.ids.tofile(folder / "visual.bin")
-    assert prompt.images[0].count == 108
-    (folder / "patches.bin").write_bytes(prompt.images[0].patches())
+    binary = Path("target/release/kotowari")
+    request = json.dumps(visual()).encode()
+    prompt = json.loads(subprocess.check_output([binary, "render", "--date", "2026-12-31"], input=request))["ids"]
+    (folder / "visual.bin").write_bytes(struct.pack(f"<{len(prompt)}I", *prompt))
+    h, w, patches = process_image(folder / "code.png", binary)
+    assert prompt.count(200092) == h * w // 4 == 108
+    (folder / "patches.bin").write_bytes(patches)
 
 
-def visual(name="code.png", model=MODELS[0], question=None):
+def visual(name="code.png", model="coder393", question=None):
     question = (
         question
         or {

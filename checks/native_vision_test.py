@@ -1,0 +1,225 @@
+"""CPU tests for checks.native_vision, with an optional tiny official HF graph."""
+
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
+
+import numpy as np
+
+from checks.native_vision import (
+    Trace,
+    compare,
+    compare_field,
+    layout,
+    load_model,
+    process_image,
+    reproduced_reduction,
+    run_worker,
+    trace_forward,
+)
+
+
+class NativeVisionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ref = self.root / "ref"
+        self.actual = self.root / "actual"
+        self.local = self.root / "local"
+        for directory in (self.ref, self.actual, self.local):
+            directory.mkdir()
+
+    def test_grid_and_shapes(self):
+        shapes = layout(12, 36)
+        self.assertEqual(len(shapes), 463)
+        self.assertEqual(shapes["patches.bf16"], [432, 1176])
+        self.assertEqual(shapes["windows.i32"], [3])
+        self.assertEqual(shapes["layer.49.gelu.bf16"], [432, 8960])
+        self.assertEqual(shapes["shuffle.bf16"], [108, 6144])
+        self.assertEqual(shapes["normalized.bf16"], [108, 6656])
+        self.assertEqual(layout(128, 128)["windows.i32"], [17])
+        for invalid in ((0, 2), (1, 2), (128, 130)):
+            with self.assertRaises(ValueError):
+                layout(*invalid)
+
+    def test_bitwise_comparison_and_localization(self):
+        shapes = {"a.bf16": [1, 2], "b.bf16": [1, 2]}
+        for name in shapes:
+            np.array([0, 0x3F80], "<u2").tofile(self.ref / name)
+            np.array([0x8000, 0x3F80], "<u2").tofile(self.actual / name)
+        np.array([0, 0x3F80], "<u2").tofile(self.local / "a.bf16")
+        np.array([0x8000, 0x3F80], "<u2").tofile(self.local / "b.bf16")
+        result = compare(self.ref, self.actual, shapes, self.local)
+        self.assertFalse(result["strict_bit_exact"])
+        self.assertEqual(result["first_divergence"], "a.bf16")
+        self.assertEqual(result["fields"]["a.bf16"]["first_index"], [0, 0])
+        self.assertEqual(result["fields"]["a.bf16"]["max_abs_finite"], 0)
+        self.assertEqual(result["local_divergences"], ["a.bf16"])
+        self.assertEqual(result["inherited_count"], 1)
+
+    def test_nonfinite_short_and_missing(self):
+        for root in (self.ref, self.actual):
+            np.array([0x7F80], "<u2").tofile(root / "a.bf16")
+        result = compare_field(self.ref, self.actual, "a.bf16", [1])
+        self.assertFalse(result["exact"])
+        self.assertEqual(result["nonfinite_pairs"], 1)
+        self.assertIn("error", compare_field(self.ref, self.actual, "a.bf16", [2]))
+        self.assertIn("error", compare_field(self.ref, self.actual, "missing.f32", [1]))
+
+    def test_bias_epilogue_never_counts_as_a_reduction(self):
+        old = {"exact": True, "different": 0, "method": "tiled_fp32_sum_bias_last"}
+        self.assertFalse(reproduced_reduction("layer.0.output.bf16", old))
+        packed = {"exact": True, "different": 0, "method": "perception_rms_packed"}
+        self.assertTrue(reproduced_reduction("normalized.bf16", packed))
+        self.assertFalse(reproduced_reduction("layer.0.output.bf16", packed))
+        self.assertFalse(reproduced_reduction("normalized.bf16", {**packed, "different": 1}))
+
+    def test_raw_rpc_output(self):
+        dest = self.root / "rpc"
+        rows = np.arange(6656, dtype="<f4").tobytes()
+        response = b"ready\nok\nok\n" + rows + b"ok\n"
+        patches = bytes(4 * 1176 * 2)
+        with patch("subprocess.run", return_value=CompletedProcess([], 0, response)) as runner:
+            run_worker("worker", dest, 2, 2, patches)
+        self.assertTrue(
+            runner.call_args.kwargs["input"].endswith(b"vision 1 2 2\n" + patches + b"features\n")
+        )
+        self.assertEqual((dest / "features.f32").read_bytes(), rows)
+
+    def test_rust_image(self):
+        image = self.root / "source.png"
+        patches = bytes(4 * 1176 * 2)
+
+        def rust(command):
+            self.assertEqual(command[:5], ["kotowari", "image", "--input", image, "--output"])
+            command[-1].write_bytes(patches)
+            return b'{"h":2,"w":2,"tokens":1}'
+
+        with patch("subprocess.check_output", side_effect=rust):
+            self.assertEqual(process_image(image, "kotowari"), (2, 2, patches))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("transformers"), "requires checks/requirements-native.txt"
+    )
+    def test_reduction_tree(self):
+        import torch
+
+        from checks.native_vision_reduction import block_sum, perception_sum
+
+        # Exact integer sums over complete rows, including partial warp tails.
+        for width in (1, 29, 32, 54, 512, 1024, 2049, 6656):
+            rows = (torch.arange(width * 6).view(2, 3, -1) % 8).float()
+            for threads in (32, 512, 1024):
+                self.assertTrue(torch.equal(block_sum(rows, threads), rows.sum(-1, keepdim=True)))
+        for count in (1, 2, 3, 4, 7, 8, 12, 16, 108):
+            rows = (torch.arange(count * 6656).view(count, -1) % 8).float()
+            self.assertTrue(torch.equal(perception_sum(rows), rows.sum(-1, keepdim=True)))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("transformers"), "requires checks/requirements-native.txt"
+    )
+    def test_native_capture_and_same_operand_replay(self):
+        import torch
+        from safetensors.torch import save_file
+        from transformers.models.muse_glimmer import modeling_muse_glimmer as muse
+
+        from checks.native_vision_reduction import tiled_attention, witnesses
+
+        config = muse.MuseGlimmerConfig(
+            dtype=torch.bfloat16,
+            text_config={
+                "vocab_size": 128,
+                "hidden_size": 16,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "intermediate_size": 32,
+                "num_hidden_layers": 1,
+                "pad_token_id": 0,
+                "eos_token_id": 1,
+                "bos_token_id": 2,
+            },
+            vision_config={
+                "hidden_size": 16,
+                "num_attention_heads": 2,
+                "num_hidden_layers": 2,
+                "patch_size": 2,
+                "intermediate_size": 24,
+                "pos_emb_height": 2,
+                "pos_emb_width": 2,
+                "layer_types": ["window_attention", "full_attention"],
+            },
+            out_hidden_size=64,
+            projector_hidden_size=20,
+        )
+        config.save_pretrained(self.root)
+        with torch.inference_mode():
+            torch.manual_seed(393)
+            model = muse.MuseGlimmerModel._from_config(
+                config, dtype=torch.bfloat16, attn_implementation="eager"
+            )
+            model.eval()
+            weights = {"model." + k: v for k, v in model.state_dict().items() if k.startswith("vision_")}
+            save_file(weights, self.root / "v.safetensors")
+            index = {"weight_map": {k: "v.safetensors" for k in weights}}
+            (self.root / "model.safetensors.index.json").write_text(json.dumps(index))
+            loaded = load_model(self.root, "cpu")
+            grid = torch.tensor([[1, 2, 4]])
+            pixels = torch.randn(8, 24)
+            native = model.get_image_features(pixel_values=pixels, image_grid_thw=grid).pooler_output[0]
+            values = {}
+
+            def capture(name, tensor):
+                values[name] = tensor.clone()
+
+            trace_forward(loaded, pixels, grid, capture)
+            self.assertEqual(len(values), 31)
+            self.assertTrue(torch.equal(values["normalized"].view(torch.int16), native.view(torch.int16)))
+            split = {}
+            trace_forward(loaded, pixels, grid, lambda k, v: split.update({k: v.clone()}), head_batch=1)
+            self.assertEqual(split.keys(), values.keys())
+            for key in values:
+                self.assertTrue(torch.equal(values[key], split[key]), key)
+            self.assertEqual(values["order"].tolist(), [0, 1, 4, 5, 2, 3, 6, 7])
+            self.assertEqual(values["windows"].tolist(), [0, 4, 8])
+            shapes = {}
+            for key, value in values.items():
+                ext = {torch.bfloat16: ".bf16", torch.int32: ".i32", torch.float32: ".f32"}[value.dtype]
+                shapes[key + ext] = list(value.shape)
+            trace_forward(loaded, pixels, grid, Trace(self.actual, shapes))
+            checks = witnesses(loaded, grid, self.actual, shapes, ["embeddings.bf16", "normalized.bf16"])
+            self.assertTrue(checks["embeddings.bf16"]["exact"])
+            self.assertTrue(checks["normalized.bf16"]["exact"])
+            layer = loaded.vision_tower.layers[0]
+            attention = tiled_attention(layer.attn, [values["layer.0." + key] for key in "qkv"], [0, 4, 8])
+            self.assertTrue(torch.equal(attention, values["layer.0.attention"]))
+            # Perturb the worker's post-attention residual and q. These inputs
+            # must reach both the norm2/MLP branches and the eager attention.
+            for name in ("layer.0.attn_residual", "layer.0.q"):
+                (self.actual / (name + ".bf16")).write_bytes(bytes(values[name].nbytes))
+            replay = Trace(self.local, shapes, self.actual)
+            trace_forward(loaded, pixels, grid, replay)
+            self.assertFalse(replay.pending)
+            self.assertEqual(len(replay.digests), len(shapes))
+            expected = layer.mlp.fc2(values["layer.0.gelu"]) + torch.zeros_like(values["layer.0.output"])
+            self.assertEqual(
+                (self.local / "layer.0.output.bf16").read_bytes(),
+                expected.view(torch.uint16).numpy().tobytes(),
+            )
+            self.assertNotEqual(
+                (self.local / "layer.0.attention.bf16").read_bytes(),
+                (self.actual / "layer.0.attention.bf16").read_bytes(),
+            )
+            self.assertEqual(
+                (self.local / "layer.1.output.bf16").read_bytes(),
+                (self.actual / "layer.1.output.bf16").read_bytes(),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
