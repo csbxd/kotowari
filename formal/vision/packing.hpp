@@ -1,0 +1,124 @@
+// Host model for row-local calls. Pointers become disjoint integer address
+// spaces (in BF16 words), launches pass the grid and thread counts explicitly.
+#define CHECK(x) (x)
+#define REQ(x) require(bool(x), "vision RPC")
+#define VTRACE(...) ((void)0)
+static void packed_grid(int patches, int total) {
+    constexpr int H = 6656, start = 7, gap = 1 << 26;
+    const int height = 2, width = patches / 2;
+    // The Rust command contains no padding bytes. Test that the worker
+    // consumes the newline and leaves even a whitespace payload byte intact.
+    string line = command(start, height, width, total);
+    istringstream cin(line + "\n \n");
+    string cmd;
+    REQ(cin >> cmd && cmd == "vision");
+#include "parse.inc"
+    REQ(offset == start && h == height && w == width && cin.get() == ' ' && cin.get() == '\n');
+    int n = h * w, cells = n / 4;
+#include "counts.inc"
+    require(packed == total && rows == (total <= 172 ? total : max(n, 172)) && linear_cells * 4 == rows,
+            "linear shape");
+    int r = 0, stream = 0, state = 0, delta = gap, index = 2 * gap, trig = 3 * gap;
+    int q = 4 * gap, v = 5 * gap;
+#include "peer.inc"
+    require(k - q == rows * D && z - v == rows * D && 2 * rows * D <= gap, "padded peer overlap");
+    int zeros = 0, normalized = 0;
+    auto cudaMemsetAsync = [&](int at, int value, size_t bytes, int) {
+        int begin = zeros ? q + n * D : z + n * 1176;
+        int end = (zeros ? q : z) + rows * D;
+        require(rows > n && value == 0 && at == begin && bytes == 2u * (end - begin), "zero tail");
+        ++zeros;
+    };
+    auto angles = [&](int blocks, int, auto...) { require(blocks == n, "real spatial rows"); };
+#include "tail.inc"
+
+    struct {
+        bool full;
+    } groups[53]{};
+    vector<int> windows{0, n};
+    for (int i = 0; i < 53; i++) {
+        groups[i].full = i % 2;
+        int consumed = 0, active = 0, calls = 0;
+        auto weight = [](int which) { return which; };
+        auto dense = [&](int, int x, int id, int dst, int m, int out, int in, int bias = -1) {
+            ++calls;
+            if (i == 0) {
+                require(x == z && dst == q && m == rows && out == D && in == 1176 && bias == -1,
+                        "patch rows");
+            } else if (i <= 50) {
+                require(bias == id + 1 && m > 0 && m % 4 == 0, "biased linear shape");
+                // A smaller row count is permissible only once a whole
+                // FP32 partial exceeds the pinned workspace on both sides.
+                require(m == total || (m <= total && size_t(m) * out * sizeof(float) > LT_BYTES),
+                        "short bias shape");
+                if (id <= 8) {
+                    const int targets[] = {q, k, v, delta};
+                    require(id == 2 * calls && m == rows && in == D && out == D && x == z &&
+                                dst == targets[calls - 1],
+                            "QKV and projection rows");
+                } else if (id == 12) {
+                    require(active == 0 && x == z + consumed * D && dst == q && in == D && out == M &&
+                                m <= MLP_TILE && consumed + m <= rows && consumed < n,
+                            "FC1 coverage");
+                    active = m;
+                } else {
+                    require(id == 14 && m == active && x == q && dst == delta + consumed * D && in == M &&
+                                out == D,
+                            "FC2 coverage");
+                    consumed += m;
+                    active = 0;
+                }
+            } else {
+                int expected = i == 51 && calls == 1 ? 6144 : 4096;
+                require(x == q && dst == delta && bias == -1 && m == linear_cells && in == expected &&
+                            out == (i == 51 ? 4096 : H),
+                        "adapter rows");
+            }
+        };
+        auto position = angles, layernorm = angles, rotate = angles, shuffle = angles;
+        auto attend = [&](int, int a, int b, int c, int d, int length) {
+            require(a == q && b == k && c == v && d == z && length == n, "padded attention");
+        };
+        auto add = [&](int blocks, int threads, int x, int y) {
+            require(blocks * threads == n * D && x == state && y == delta, "padded residual");
+        };
+        auto gelu = [&](int blocks, int threads, int target, int input) {
+            require(blocks * threads == (i == 51 ? linear_cells * 4096 : active * M) && target == q &&
+                        input == (i == 51 ? delta : q),
+                    "GELU shape");
+        };
+        auto normalize = [&](int, int input, int count, int cells_in_pack) {
+            ++normalized;
+            require(input == delta && count == n / 4 && cells_in_pack == total / 4, "RMS real rows");
+        };
+#include "schedule.inc"
+        if (i > 0 && i <= 50)
+            require(consumed == rows && active == 0, "MLP cover");
+        else
+            require(calls == (i == 51 ? 2 : 1), "projection count");
+    }
+    require(zeros == (rows > n ? 2 : 0), "tail initialization");
+#include "result.inc"
+    require(normalized == 1 && result == n / 4 * H, "returned feature count");
+}
+#undef CHECK
+#undef REQ
+#undef VTRACE
+
+static void packed_cases() {
+    int shapes = 0;
+    require(LT_BYTES == 1048576 && FULL_ROWS == 172 && MLP_TILE == 2048 &&
+                (FULL_ROWS - 4) * D * sizeof(float) <= LT_BYTES,
+            "workspace threshold");
+    for (int n = 4; n <= MAXN; n += 4) {
+        for (int p = n; p <= max(n, 172); p += 4) {
+            packed_grid(n, p);
+            ++shapes;
+        }
+        // The SMT bound identifies the same row shape for all larger
+        // packs. Exercise the largest legal wire value in addition.
+        packed_grid(n, 4 * 1048576);
+    }
+    require(shapes == 4999, "packing domain");
+    cout << "COVER " << shapes << " real/padded shape pairs, 53 groups, packed RPC through 4194304 patches\n";
+}
