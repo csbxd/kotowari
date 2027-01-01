@@ -199,6 +199,15 @@ fn tokenizer() -> Tokenizer {
         ("y", 1),
         ("ðŁ", 2),
         ("Įį", 3),
+        (" to=f", 4),
+        (r#"<atem:invoke name="f"></atem:invoke>"#, 5),
+        ("assistant to=f", 6),
+        (r#"{"k":"v"}"#, 7),
+        (r#"<atem:parameter name="k">cut"#, 8),
+        (" to=self", 9),
+        ("plan to=", 10),
+        ("commentary", 11),
+        ("assistant to=commentary", 12),
         ("<|message|>", 200023),
         ("<|eot|>", 200008),
         ("<|patch|>", 200092),
@@ -263,13 +272,14 @@ async fn post_body(
 async fn mock_server(
     dir: &std::path::Path,
     template: &str,
+    tokens: &[u32],
 ) -> Result<(
     String,
     Arc<Api>,
     watch::Sender<bool>,
     tokio::task::JoinHandle<Result<()>>,
 )> {
-    let binary = crate::slot::mock_worker(dir, &[200023, 0, 200008])?;
+    let binary = crate::slot::mock_worker(dir, tokens)?;
     let slot = Slot::start(&binary, 8192, 8, 1.).await?;
     let config = Config {
         binary,
@@ -290,12 +300,134 @@ async fn mock_server(
 }
 
 #[tokio::test]
+async fn responses_close_calls_at_muse_boundaries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // A complete ATEM invocation, a JSON invocation whose arguments are
+    // flushed at EOM, and a third invocation cut off inside a parameter.
+    let tokens = [
+        4, 200023, 5, 200007, 200022, 6, 200023, 7, 200007, 200022, 6, 200023, 8,
+    ];
+    let (auth, api, stop, run) = mock_server(dir.path(), "x", &tokens).await?;
+    for (budget, completed, open) in [
+        (4, 1, false),
+        (6, 1, false),
+        (7, 1, true),
+        (9, 2, false),
+        (13, 2, true),
+    ] {
+        for stream in [true, false] {
+            let request = json!({"input":"x","max_output_tokens":budget,"stream":stream,
+                "tools":[{"type":"function","name":"f"}]});
+            let (status, text) = post_body(&api, &auth, "/v1/responses", request).await?;
+            assert_eq!(status, 200);
+            let response: Value = if stream {
+                let events: Vec<Value> = text
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("data: "))
+                    .map(serde_json::from_str)
+                    .collect::<Result<_, _>>()?;
+                for (i, e) in events.iter().enumerate() {
+                    assert_eq!(e["sequence_number"], i);
+                }
+                let end = events.last().unwrap();
+                assert_eq!(end["type"], "response.incomplete");
+                for kind in [
+                    "response.function_call_arguments.done",
+                    "response.output_item.done",
+                ] {
+                    let done: Vec<_> = events.iter().filter(|e| e["type"] == kind).collect();
+                    assert_eq!(done.len(), completed);
+                    for (i, event) in done.iter().enumerate() {
+                        assert_eq!(event["output_index"], i);
+                        let item = &end["response"]["output"][i];
+                        if let Some(args) = event.get("arguments") {
+                            assert_eq!(args, &item["arguments"]);
+                        } else {
+                            assert_eq!(&event["item"], item);
+                        }
+                    }
+                }
+                end["response"].clone()
+            } else {
+                serde_json::from_str(&text)?
+            };
+            assert_eq!(response["status"], "incomplete");
+            assert_eq!(response["usage"]["output_tokens"], budget);
+            let items = response["output"].as_array().unwrap();
+            assert_eq!(items.len(), completed + usize::from(open));
+            for (i, item) in items[..completed].iter().enumerate() {
+                assert_eq!(item["status"], "completed");
+                assert_eq!(item["arguments"], ["{}", r#"{"k":"v"}"#][i]);
+            }
+            if open {
+                assert_eq!(items[completed]["status"], "incomplete");
+                assert!(responses::prepare(json!({"input":items})).is_err());
+            }
+            let (chat, _) = responses::prepare(json!({"input":items[..completed]}))?;
+            crate::request::normalize(chat, true, "off")?;
+        }
+    }
+    stop.send(true)?;
+    run.await?
+}
+
+#[tokio::test]
+async fn responses_keep_adjacent_messages_and_count_mixed_reasoning_tokens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // "plan to=" is a single token that straddles an implicit header. The
+    // following "commentary" token belongs entirely to that header.
+    let tokens = [
+        9, 200023, 10, 11, 200023, 0, 200007, 200022, 12, 200023, 1, 200008,
+    ];
+    let (auth, api, stop, run) = mock_server(dir.path(), "x", &tokens).await?;
+    let (_, text) = post_body(&api, &auth, "/v1/responses", json!({"input":"x"})).await?;
+    let response: Value = serde_json::from_str(&text)?;
+    assert_eq!(
+        response["usage"]["output_tokens_details"]["reasoning_tokens"],
+        1
+    );
+    let items = response["output"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["content"][0]["text"], "plan");
+    for (item, expected) in items[1..].iter().zip(["x", "y"]) {
+        assert_eq!(item["phase"], "commentary");
+        assert_eq!(item["content"][0]["text"], expected);
+    }
+    let (_, text) = post_body(
+        &api,
+        &auth,
+        "/v1/chat/completions",
+        json!({"messages":[{"role":"user","content":"x"}],"stream":true}),
+    )
+    .await?;
+    let deltas: Vec<Value> = text
+        .lines()
+        .filter_map(|s| s.strip_prefix("data: "))
+        .take_while(|s| *s != "[DONE]")
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let deltas: Vec<_> = deltas.iter().map(|v| &v["choices"][0]["delta"]).collect();
+    assert_eq!(
+        deltas,
+        [
+            &json!({"role":"assistant","content":""}),
+            &json!({"reasoning_content":"plan"}),
+            &json!({"content":"x"}),
+            &json!({"content":"y"}),
+            &json!({})
+        ]
+    );
+    stop.send(true)?;
+    run.await?
+}
+
+#[tokio::test]
 async fn media_stream_handshake_and_disconnect() -> Result<()> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::{fs, io::Cursor};
 
     let dir = tempfile::tempdir()?;
-    let (auth, api, stop, run) = mock_server(dir.path(), "<|patch|>").await?;
+    let (auth, api, stop, run) = mock_server(dir.path(), "<|patch|>", &[200023, 0, 200008]).await?;
     let pid = dir.path().join("pid");
     let before = fs::read(&pid)?;
     let pause = dir.path().join("pause");
@@ -393,7 +525,7 @@ async fn media_stream_handshake_and_disconnect() -> Result<()> {
 async fn worker_streaming_usage_and_recovery() -> Result<()> {
     use std::fs;
     let dir = tempfile::tempdir()?;
-    let (auth, api, stop, run) = mock_server(dir.path(), "x").await?;
+    let (auth, api, stop, run) = mock_server(dir.path(), "x", &[200023, 0, 200008]).await?;
     let chat = "/v1/chat/completions";
     let prompt = json!({"messages":[{"role":"user","content":"x"}],"logprobs":true});
     let (status, text) = post_body(&api, &auth, chat, prompt.clone()).await?;

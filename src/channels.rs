@@ -1,6 +1,10 @@
 //! Incremental Muse recipient, UTF-8 and ATEM decoding for both response modes.
 
-use std::{collections::HashSet, mem, sync::LazyLock};
+use std::{
+    collections::{HashSet, VecDeque},
+    mem,
+    sync::LazyLock,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
@@ -198,6 +202,15 @@ struct Tool {
     keys: HashSet<String>,
 }
 
+/// A single MESSAGE token can flush an old message and open a new tool call.
+/// Keep the boundary out of the public Chat deltas. An empty tail still closes
+/// an item, even if generation stops before the next recipient produces text.
+#[derive(Default)]
+pub(crate) struct Step {
+    pub closed: Option<Vec<Value>>,
+    pub current: Vec<Value>,
+}
+
 pub struct Channels<'a> {
     tok: &'a Tokenizer,
     channel: Channel,
@@ -212,6 +225,7 @@ pub struct Channels<'a> {
     content: String,
     reasoning: String,
     reasoning_tokens: usize,
+    header_tokens: VecDeque<usize>,
     done: Option<String>,
 }
 
@@ -235,6 +249,7 @@ impl<'a> Channels<'a> {
             content: String::new(),
             reasoning: String::new(),
             reasoning_tokens: 0,
+            header_tokens: VecDeque::new(),
             done: None,
         }
     }
@@ -573,6 +588,7 @@ impl<'a> Channels<'a> {
         if self.channel != Channel::Text {
             self.channel = Channel::Header;
         }
+        self.header_tokens.clear();
         for stop in &mut self.stops {
             stop.matched = 0;
         }
@@ -602,43 +618,71 @@ impl<'a> Channels<'a> {
     }
 
     pub fn step(&mut self, token: u32) -> Result<Vec<Value>> {
-        let mut out = Vec::new();
+        let Step { closed, current } = self.step_items(token)?;
+        if let Some(mut tail) = closed {
+            tail.extend(current);
+            return Ok(tail);
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn step_items(&mut self, token: u32) -> Result<Step> {
+        let mut out = Step::default();
         if self.done.is_some() {
             return Ok(out);
         }
         if matches!(token, END | EOT) {
-            return self.finish("stop");
+            out.current = self.finish("stop")?;
+            return Ok(out);
         }
-        if self.channel != Channel::Text {
-            if matches!(token, EOM | START) {
-                if self.channel == Channel::Tool && !self.parallel {
-                    return self.finish("stop");
-                }
-                self.flush(false, &mut out)?;
+        if self.channel != Channel::Text && matches!(token, EOM | START | MESSAGE) {
+            let header = if token == MESSAGE
+                && (self.channel == Channel::Header || self.header.trim_start().starts_with("to="))
+            {
+                mem::take(&mut self.header)
+            } else {
+                String::new()
+            };
+            if self.channel == Channel::Tool && !self.parallel {
+                out.current = self.finish("stop")?;
                 return Ok(out);
             }
-            if token == MESSAGE {
-                let header = if self.channel == Channel::Header
-                    || self.header.trim_start().starts_with("to=")
-                {
-                    mem::take(&mut self.header)
-                } else {
-                    String::new()
-                };
-                if self.channel == Channel::Tool && !self.parallel {
-                    return self.finish("stop");
+            // For an implicit switch out of reasoning, exclude only whole
+            // tokens in the confirmed header. Count a mixed token as reasoning.
+            if self.channel == Channel::Reasoning && !header.is_empty() {
+                let mut remaining = header.len();
+                for &n in self.header_tokens.iter().rev() {
+                    if n > remaining {
+                        break;
+                    }
+                    remaining -= n;
+                    self.reasoning_tokens -= 1;
                 }
-                self.flush(false, &mut out)?;
-                if self.done.is_none() {
-                    self.begin(&header, &mut out)?;
-                }
-                return Ok(out);
             }
+            self.flush(false, out.closed.insert(Vec::new()))?;
+            if token == MESSAGE && self.done.is_none() {
+                self.begin(&header, &mut out.current)?;
+            }
+            return Ok(out);
         }
-        self.reasoning_tokens += usize::from(self.channel == Channel::Reasoning);
-        let text = decode(&mut self.tail, token_bytes(self.tok, token)?);
+        let bytes = token_bytes(self.tok, token)?;
+        let n = bytes.len();
+        let text = decode(&mut self.tail, bytes);
         if !text.is_empty() {
-            self.accept(&text, &mut out)?;
+            self.accept(&text, &mut out.current)?;
+        }
+        if self.channel == Channel::Reasoning {
+            self.reasoning_tokens += 1;
+            // A possible next recipient is a bounded ASCII suffix. Keep its
+            // actual token widths, since encoding that suffix again can merge.
+            if self.header.is_empty() || !self.tail.is_empty() {
+                self.header_tokens.clear();
+            } else {
+                self.header_tokens.push_back(n);
+                while self.header_tokens.len() > self.header.len() {
+                    self.header_tokens.pop_front();
+                }
+            }
         }
         Ok(out)
     }
@@ -765,6 +809,10 @@ mod tests {
         assert_eq!(c.done(), Some("length"));
         assert_eq!(c.message()["message"]["content"], "text to=foo pat");
         assert_eq!(c.message()["message"]["reasoning_content"], "private");
+        assert_eq!(c.reasoning_tokens(), "private".len());
+        let mut c = channel(json!({}), &[]);
+        run(&mut c, " to=self<|message|>literal to=user<|eom|>").unwrap();
+        assert_eq!(c.reasoning_tokens(), "literal to=user".len());
     }
 
     #[test]

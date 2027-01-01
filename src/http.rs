@@ -654,7 +654,16 @@ async fn infer(
             count += 1;
             let id = token.id;
             reply.logs.capture(token, channels.is_content());
-            for delta in channels.step(id)? {
+            let step = channels.step_items(id)?;
+            if let Some(tail) = step.closed {
+                for delta in tail {
+                    reply.delta(out, tok, delta)?;
+                }
+                if let Some(bridge) = &mut reply.bridge {
+                    out.events(bridge.boundary())?;
+                }
+            }
+            for delta in step.current {
                 reply.delta(out, tok, delta)?;
             }
             if reply.chat && id == 200023 {

@@ -500,6 +500,14 @@ impl Responses {
         self.numbered(events)
     }
 
+    /// A Muse message can end before the next item produces any delta.
+    /// Finalize it now so a later length cutoff affects only the open item.
+    pub(crate) fn boundary(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        self.close("completed", &mut events);
+        self.numbered(events)
+    }
+
     fn close(&mut self, status: &str, events: &mut Vec<Value>) {
         let Some(kind) = self.active.take() else {
             return;
