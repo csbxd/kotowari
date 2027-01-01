@@ -20,6 +20,14 @@ impl Trace {
         self.blocks.iter().flat_map(|(_, data)| data.chunks(BYTES))
     }
 
+    fn scores_sha256(&self) -> String {
+        let mut digest = Sha256::new();
+        for row in self.rows() {
+            digest.update(row);
+        }
+        format!("{:x}", digest.finalize())
+    }
+
     fn check(&self, n: usize, width: usize) -> Result<()> {
         let mut emitted = 0;
         for (limit, block) in &self.blocks {
@@ -163,7 +171,7 @@ async fn exercise(slot: &mut Slot, renderer: &Renderer) -> Result<Vec<Value>> {
         } else {
             body["prompt"] = json!(&ids[..boundary - 3]);
         }
-        let p = renderer.prepare(body, false, scale, "off")?;
+        let mut p = renderer.prepare(body, false, scale, "off")?;
         let n = p.prompt.ids.len();
         slot.width = width;
         let (serial, reused) = capture(slot, &p, "off").await.context(case)?;
@@ -217,16 +225,22 @@ async fn exercise(slot: &mut Slot, renderer: &Renderer) -> Result<Vec<Value>> {
                 "{case} did not commit multiple rows after the boundary"
             );
         }
-        let mut digest = Sha256::new();
-        for row in serial.rows() {
-            digest.update(row);
-        }
-        cases.push(
-            json!({"case":case, "model":model, "scale":p.prompt.variant.1, "prompt":n,
+        let mut report = json!({"case":case, "model":model, "scale":p.prompt.variant.1, "prompt":n,
             "serial_cached":reused, "draft_cached":cached, "eos":EOS.contains(serial.ids.last().unwrap()),
             "width":width,"rows":emitted, "blocks":commits, "restarts":restarts,
-            "scores_sha256":format!("{:x}",digest.finalize())}),
-        );
+            "scores_sha256":serial.scores_sha256()});
+        if case == "million" {
+            // Both previous paths share the restored fork. Recompute its edited
+            // prompt from position zero before certifying the cached scores.
+            p.body["cache_prompt"] = false.into();
+            let (cold, hit) = capture(slot, &p, "off").await.context("million cold")?;
+            ensure!(hit == 0, "unexpected hit in cold full-context fork");
+            serial.matches(&cold, n).context("million cold")?;
+            report["cold_cached"] = hit.into();
+            report["cold_rows"] = cold.ids.len().into();
+            report["cold_scores_sha256"] = cold.scores_sha256().into();
+        }
+        cases.push(report);
         match case {
             "plain" => plain = Some(serial),
             "sp" => ensure!(

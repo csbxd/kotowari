@@ -50,6 +50,8 @@ def score_fixture():
                 scores_sha256=("1" if name == "sp" else "0") * 64,
             )
         )
+        if name == "million":
+            cases[-1].update(cold_cached=0, cold_rows=40, cold_scores_sha256="0" * 64)
     return dict(test="step_scores", passed=True, vocab=VOCAB, cases=cases)
 
 
@@ -125,6 +127,26 @@ class ScoreAudit(unittest.TestCase):
         self.assertFalse(audit.step_scores(data)["full_context"])
         with self.assertRaises(ValueError):
             audit.step_scores(data, require_full=True)
+
+    def test_cold_fork_is_required_only_on_edited_million_prompt(self):
+        for field, bad_values in (
+            ("cold_cached", (1, False, 0.0)),
+            ("cold_rows", (39, 41, 40.0)),
+            ("cold_scores_sha256", ("f" * 64, "0" * 63, None)),
+        ):
+            data = score_fixture()
+            fork, retrieval = data["cases"][-2:]
+            value = fork.pop(field)
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                audit.step_scores(data)
+            for bad in bad_values:
+                fork[field] = bad
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    audit.step_scores(data, require_full=True)
+            fork[field] = value
+            retrieval[field] = value
+            with self.subTest(unexpected=field), self.assertRaises(ValueError):
+                audit.step_scores(data)
 
     def test_boundary_after_sixteen(self):
         for name, cutoff in (("stripe", 19), ("million", 16)):

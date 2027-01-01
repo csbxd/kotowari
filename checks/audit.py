@@ -348,6 +348,7 @@ def step_scores(record, *, require_full=False):
     )
     rows = 0
     counts = ("prompt", "width", "serial_cached", "draft_cached", "rows", "restarts")
+    cold_fields = ("cold_cached", "cold_rows", "cold_scores_sha256")
     for name, (prefix, width) in expected.items():
         case = cases[name]
         require(
@@ -363,7 +364,20 @@ def step_scores(record, *, require_full=False):
         require(case["draft_cached"] == n, "DFlash did not restore all prompt positions")
         if name == "million":
             require(1_000_000 <= case["serial_cached"] <= n - 4096, "Incorrect fork across 1M prefix")
+            require(
+                type(case.get("cold_cached")) is int and case["cold_cached"] == 0,
+                "Missing or reused cold full-context fork",
+            )
+            require(
+                type(case.get("cold_rows")) is int and case["cold_rows"] == case["rows"],
+                "Different row count for cold full-context fork",
+            )
+            require(
+                check_digest(case.get("cold_scores_sha256")) == case["scores_sha256"],
+                "Cold full-context fork changed target scores",
+            )
         else:
+            require(case.keys().isdisjoint(cold_fields), "Unexpected full-context fork comparison")
             require(case["serial_cached"] == 0, "Unexpected cold cache hit")
         seen = restarts = 0
         late_multi = False
