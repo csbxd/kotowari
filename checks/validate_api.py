@@ -12,6 +12,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from .harness_wire import completion_stream, decode, events, validate
+
 BASE, SP = "coder393", "coder393-sp"
 FIXTURES = Path("tests")
 
@@ -62,13 +64,20 @@ def test():
         with call(url, params, authorized) as res:
             if params and params.get("stream"):
                 chunks = []
-                for line in res:
-                    if line.strip() == b"data: [DONE]":
+                records = events(res)
+                for name, data in records:
+                    assert name is None
+                    if data == "[DONE]":
+                        assert next(records, None) is None
                         return chunks
-                    if line.startswith(b"data: "):
-                        chunks.append(json.loads(line[6:]))
+                    chunk = decode(data)
+                    assert "error" not in chunk
+                    chunks.append(chunk)
                 raise AssertionError("missing end event")
-            return json.load(res)
+            result = decode(res.read())
+            if params:
+                validate(result, url, {"model": BASE, **params})
+            return result
 
     chat = "/v1/chat/completions"
     raw = "/v1/completions"
@@ -92,7 +101,8 @@ def test():
         try:
             api(url, params, authorized)
         except urllib.error.HTTPError as e:
-            assert e.code == status and "error" in json.load(e)
+            with e:
+                assert e.code == status and "error" in json.load(e)
             record("error", url=url, status=status)
         else:
             raise AssertionError("request was not rejected")
@@ -113,11 +123,7 @@ def test():
             params["model"] = name
         r = api(raw, params)
         ch = r["choices"][0]
-        assert (
-            r["model"] == (name or BASE)
-            and r["timings"]["cache_n"] == r["usage"]["prompt_tokens_details"]["cached_tokens"]
-        )
-        return (ch["logprobs"]["content"][0]["logprob"], ch["text"]), r["timings"]
+        return (ch["logprobs"]["content"][0]["logprob"], ch), r["timings"]
 
     refs = {model: sample(model, False)[0] for model in ids}
     mem = memory()
@@ -153,7 +159,8 @@ def test():
         (None, False),
     ]:
         fingerprint, t = sample(name)
-        assert fingerprint == refs[name or BASE] and (t["cache_n"] > 0) == hit
+        assert fingerprint == refs[name or BASE]
+        assert (t["prompt_n"] == 0) if hit else (t["cache_n"] == 0)
         assert memory() == mem
         record("alias", name=name, logprob=fingerprint[0], cached=t["cache_n"], cold_match=True, memory=mem)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -251,30 +258,38 @@ def test():
             }
         ],
         "tools": tools,
+        "parallel_tool_calls": False,
         "temperature": 0,
         "max_tokens": 256,
         "reasoning_effort": "low",
         "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
     }
     result = api(chat, args)["choices"][0]
-    tc = result["message"]["tool_calls"][0]
+    (tc,) = result["message"]["tool_calls"]
     assert result["finish_reason"] == "tool_calls" and tc["function"]["name"] == "get_weather"
-    assert "Paris" in json.loads(tc["function"]["arguments"])["city"]
-    chunks = api(chat, dict(args, stream=True, tool_choice="required"))
-    parts = [d for e in chunks for d in e["choices"][0]["delta"].get("tool_calls", [])]
-    assert (
-        len(parts) > 1 and "".join(d["function"]["arguments"] for d in parts) == tc["function"]["arguments"]
+    city = decode(tc["function"]["arguments"])["city"]
+    assert isinstance(city, str) and "Paris" in city
+    streamed = dict(
+        args, model=BASE, stream=True, tool_choice="required", stream_options={"include_usage": True}
     )
-    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    with call(chat, streamed) as response:
+        frames = list(events(response))
+    replay = validate(completion_stream(iter(frames), chat=True), chat, streamed)
+    (replayed,) = replay.output["tool_calls"]
+    assert replay.finish == "tool_calls" and replayed["function"] == tc["function"]
+    fragments = sum(
+        len(c["delta"].get("tool_calls", [])) for _, frame in frames[:-1] for c in decode(frame)["choices"]
+    )
+    assert fragments > 1
     args["messages"].extend(
-        [result["message"], {"role": "tool", "tool_call_id": tc["id"], "content": '{"celsius":23}'}]
+        [replay.output, {"role": "tool", "tool_call_id": replayed["id"], "content": '{"celsius":23}'}]
     )
     answer = api(chat, dict(args, tool_choice="auto"))["choices"][0]
     record(
         "tool_round_trip",
         tool=tc["function"]["name"],
-        arguments=json.loads(tc["function"]["arguments"]),
-        fragments=len(parts),
+        city_ok=True,
+        fragments=fragments,
         finish=result["finish_reason"],
         followup_correct="23" in answer["message"]["content"],
     )
@@ -333,7 +348,10 @@ def test():
     with call(
         raw, {"prompt": "def fibonacci(n):\n", "temperature": 0, "max_tokens": 32768, "stream": True}
     ) as resp:
-        assert resp.readline().startswith(b"data: ")
+        name, data = next(events(resp))
+        assert name is None and data != "[DONE]"
+        (first,) = decode(data)["choices"]
+        assert first["text"] and first["finish_reason"] is None
     start = time.monotonic()
     assert sample(BASE, False)[0] == refs[BASE]
     elapsed = time.monotonic() - start

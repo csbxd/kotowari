@@ -4,12 +4,11 @@ import argparse
 import array
 import base64
 import concurrent.futures
-import json
 import threading
 import time
 from pathlib import Path
 
-from .harness_wire import check, completion_stream, decode, events
+from .harness_wire import CHAT, RAW, check, completion_stream, decode, events, parse, validate
 from .validate_api import BASE, SP, client, memory, record
 
 
@@ -26,7 +25,7 @@ def timed_stream(call, body):
             yield name, data
 
     start = time.monotonic()
-    with call("/v1/completions", body) as response:
+    with call(RAW, body) as response:
         result = completion_stream(observed(response), chat=False)
     check(first is not None, "no visible completion text")
     return result, (first - start) * 1000, time.monotonic() - start
@@ -51,6 +50,7 @@ def check_images(call):
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         stats = pool.submit(monitor)
         try:
+            small = None
             for file in ("code.png", "max.png", "code.png"):
                 image = base64.b64encode((Path("tests") / file).read_bytes()).decode()
                 content = [
@@ -65,12 +65,15 @@ def check_images(call):
                         "max_tokens": 1,
                         "temperature": 0,
                     }
-                    with call("/v1/chat/completions", body) as resp:
-                        result = json.load(resp)
+                    with call(CHAT, body) as resp:
+                        result = parse(resp, CHAT, body)
                     after = memory()
-                    n = result["usage"]["prompt_tokens"]
-                    check((n > 4096) == (file == "max.png"), "unexpected image token budget")
-                    check(result["timings"]["cache_n"] == 0, "unexpected media cache hit")
+                    n = result.n
+                    if small is None:
+                        small = n
+                    # Identical text, 108 visual positions in code.png and 4096 in max.png.
+                    expected = small + (4096 - 108 if file == "max.png" else 0)
+                    check(n == expected and small > 108, "unexpected image token budget")
                     record(
                         "idle_after_image",
                         model=name,
@@ -78,7 +81,7 @@ def check_images(call):
                         prompt_tokens=n,
                         before_mib=[m[1] for m in mem],
                         after_mib=[m[1] for m in after],
-                        prompt_ms=result["timings"]["prompt_ms"],
+                        prompt_ms=result.timings["prompt_ms"],
                     )
                     check(mem == after, "unexpected idle GPU allocation after image encoding")
         finally:
@@ -108,11 +111,11 @@ def check_slow_media(call):
         ],
     }
     start = time.monotonic()
-    with call("/v1/chat/completions", body) as response:
+    with call(CHAT, body) as response:
         headers = (time.monotonic() - start) * 1000
-        result = completion_stream(events(response), chat=True)
-    ttft = result["timings"]["ttft_ms"]
-    record("slow_media", header_ms=headers, ttft_ms=ttft, prompt_tokens=result["usage"]["prompt_tokens"])
+        result = parse(response, CHAT, body)
+    ttft = result.timings["ttft_ms"]
+    record("slow_media", header_ms=headers, ttft_ms=ttft, prompt_tokens=result.n)
     check(headers < 10000 and headers < ttft, "image stream opened only after long prefill")
 
 
@@ -131,10 +134,10 @@ def archive(call, length, budget):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    texts = []
+    samples = []
     for phase in ("cold", "repeat"):
         result, ttft, elapsed = timed_stream(call, body)
-        texts.append(result["choices"][0]["text"])
+        samples.append(validate(result, RAW, body))
         record(
             name,
             phase=phase,
@@ -144,14 +147,10 @@ def archive(call, length, budget):
             timings=result["timings"],
         )
         cached = 0 if phase == "cold" else length
-        check(
-            result["usage"]["prompt_tokens"] == len(ids)
-            and result["usage"]["prompt_tokens_details"]["cached_tokens"] == cached
-            and result["timings"]["cache_n"] == cached,
-            "incorrect HTTP cache accounting",
-        )
+        check(samples[-1].n == length and samples[-1].cached == cached, "incorrect HTTP cache accounting")
+    samples[0].same(samples[1])
     check(
-        texts[0] == texts[1] and all(k in texts[0] for k in ("PINE-7429", "LIME-5631", "RUBY-2087")),
+        all(k in samples[0].answer for k in ("PINE-7429", "LIME-5631", "RUBY-2087")),
         "cold or warm retrieval failed",
     )
     record(name + "_retrieval", match=True, three_keys=True)

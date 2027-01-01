@@ -202,6 +202,7 @@ def completion_stream(records, chat):
         check(identity == head, "inconsistent chunk identity")
         if finish:
             check(chunk["choices"] == [] and isinstance(chunk["usage"], dict), "bad usage tail")
+            check(chunk.get("timings", timings) == timings, "usage changed finish timings")
             usage = chunk["usage"]
             continue
         (choice,) = chunk["choices"]
@@ -254,27 +255,36 @@ def completion_stream(records, chat):
 
 def verify_logprobs(body, choice, chat, text):
     logs = choice["logprobs"]
-    if body.get("logprobs") is None:
+    legacy = not chat and body.get("logprobs") is None and bool(body.get("n_probs"))
+    if not legacy and (body.get("logprobs") is None or body.get("logprobs") is False):
         check(logs is None, "unsolicited logprobs")
         return
-    if not text:
+    if not text and not legacy:
         check(logs is None, "non-visible token has logprobs")
         return
 
     def probability(v):
         return number(v) and v <= 0
 
-    if chat:
-        check(set(logs) == {"content"}, "invalid Chat logprobs")
+    if chat or legacy:
+        check(
+            isinstance(logs, dict) and set(logs) == {"content"} and logs["content"],
+            "invalid token logprobs",
+        )
+        count = body["n_probs"] if legacy else body.get("top_logprobs", body.get("n_probs", 0))
         visible = bytearray()
         for token in logs["content"]:
             top = token["top_logprobs"]
-            check(len(top) == body.get("top_logprobs", 0), "wrong Chat top count")
+            check(len(top) == count, "wrong top count")
             for t in [token, *top]:
-                check(probability(t["logprob"]), "invalid Chat probability")
+                check(probability(t["logprob"]), "invalid token probability")
                 check(bytes(t["bytes"]).decode("utf8", "replace") == t["token"], "token/byte mismatch")
             visible.extend(token["bytes"])
-        check(visible == text.encode(), "Chat probabilities cover different bytes")
+        # Raw n_probs includes EOS and stopped tokens, even on the finish frame.
+        if legacy:
+            check(visible.decode("utf8", "replace").startswith(text), "wrong legacy token bytes")
+        else:
+            check(visible == text.encode(), "Chat probabilities cover different bytes")
         return
     names = ("tokens", "text_offset", "token_logprobs", "top_logprobs")
     check(set(logs) == set(names), "invalid text logprobs")
@@ -344,14 +354,19 @@ class Sample:
 
 def parse(response, path, body):
     check(response.status == 200, f"unexpected HTTP {response.status}")
-    chat, responses = path == CHAT, path == RESP
-    stream = body.get("stream", False)
-    if stream:
+    if body.get("stream"):
         records = events(response)
-        obj = response_stream(records) if responses else completion_stream(records, chat)
+        obj = response_stream(records) if path == RESP else completion_stream(records, path == CHAT)
     else:
         check(response.headers.get_content_type() == "application/json", "expected JSON body")
         obj = decode(response.read())
+    return validate(obj, path, body)
+
+
+def validate(obj, path, body):
+    """Check both decoded JSON and a reconstructed completion stream."""
+    chat, responses = path == CHAT, path == RESP
+    stream = body.get("stream", False)
     check(nonempty(obj["id"]) and obj["model"] == body["model"], "incorrect identity")
     usage, reason, logs, calls = obj["usage"], "", None, []
     if responses:
@@ -423,6 +438,8 @@ def parse(response, path, body):
             text = output = choice["text"]
         check(finish == "length" or bool(calls) == (finish == "tool_calls"), "bad tool finish")
         verify_logprobs(body, choice, chat, text)
+        if not chat and body.get("n_probs") and body.get("logprobs") is None:
+            check(len(logs["content"]) == usage[second], "missing raw token probabilities")
     check(isinstance(text, str) and isinstance(reason, str), "bad output channel")
     if path != RAW:
         check(not MARKER.search(text) and not MARKER.search(reason), "leaked native control syntax")

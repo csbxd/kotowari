@@ -1,13 +1,17 @@
 """Offline regression cases. Run python -m unittest checks.harness_test."""
 
+import array
 import io
 import json
+import threading
 import unittest
 from contextlib import redirect_stdout
 from http.client import HTTPResponse
+from unittest.mock import patch
 
-from .harness import BASE, SENTINEL, Suite, chat, code, responses, stream
+from .harness import BASE, CAP, SENTINEL, SP, Suite, chat, code, responses, stream
 from .harness_wire import CHAT, RAW, RESP, Violation, decode, events, parse
+from .validate_live import archive, check_images, timed_stream
 
 TIMINGS = {"cache_n": 2, "prompt_n": 7, "predicted_n": 8, "queue_ms": 0, "ttft_ms": 1}
 
@@ -157,13 +161,49 @@ class WireTest(unittest.TestCase):
         frames = chat_frames()
         header = {"index": 0, "type": "function", "id": "c", "function": {"name": "f", "arguments": ""}}
         frame = frames.pop(1)
-        for i, call in enumerate([header, {"index": 0, "function": {"arguments": "{}"}}]):
+        calls = [
+            header,
+            {"index": 0, "function": {"arguments": '{"code":"007"'}},
+            {"index": 0, "function": {"arguments": "}"}},
+        ]
+        for i, call in enumerate(calls):
             ch = dict(frame["choices"][0], delta={"tool_calls": [call]})
             frames.insert(1 + i, dict(frame, choices=[ch]))
         frames[-2]["choices"][0]["finish_reason"] = "tool_calls"
         sample = parse(reply(records(frames)), CHAT, stream(CHAT, chat("x")))
         self.assertIsNone(sample.output["content"])
-        self.assertEqual(sample.output["tool_calls"][0]["function"]["arguments"], "{}")
+        (tool,) = sample.output["tool_calls"]
+        self.assertEqual((tool["id"], decode(tool["function"]["arguments"])), ("c", {"code": "007"}))
+        calls[-1]["function"]["arguments"] = ',"code":"8"}'
+        with self.assertRaisesRegex(Violation, "duplicate JSON key"):
+            parse(reply(records(frames)), CHAT, stream(CHAT, chat("x")))
+
+    def test_raw_legacy_finish_scores(self):
+        def entry(text):
+            top = {"token": "x", "bytes": [120], "logprob": -1.0}
+            return dict(token=text, bytes=list(text.encode()), logprob=-0.5, top_logprobs=[top])
+
+        body = stream(RAW, dict(model=SP, prompt=[32] * 9, n_probs=1, max_tokens=8))
+        head = dict(model=SP, id="r", created=1, object="text_completion", usage=None)
+        visible = [entry(c) for c in "abcdefg"]
+        delta = dict(index=0, text="abcdefg", finish_reason=None, logprobs={"content": visible})
+        stop = dict(index=0, text="", finish_reason="stop", logprobs={"content": [entry("<|eot|>")]})
+        frames = [
+            dict(head, choices=[delta]),
+            dict(head, choices=[stop], timings=TIMINGS),
+            dict(head, choices=[], timings=TIMINGS, usage=usage()),
+        ]
+        sample = parse(reply(records(frames)), RAW, body)
+        self.assertEqual((sample.answer, sample.logs["content"][-1]["token"]), ("abcdefg", "<|eot|>"))
+        with self.assertRaisesRegex(Violation, "incorrect identity"):
+            parse(reply(records(frames)), RAW, dict(body, model=BASE))
+        frames[-1]["timings"] = dict(TIMINGS, cache_n=0)
+        with self.assertRaisesRegex(Violation, "finish timings"):
+            parse(reply(records(frames)), RAW, body)
+        frames[-1]["timings"] = TIMINGS
+        stop["logprobs"] = None
+        with self.assertRaisesRegex(Violation, "missing raw token"):
+            parse(reply(records(frames)), RAW, body)
 
     def test_raw_offsets(self):
         logs = {
@@ -187,9 +227,6 @@ class WireTest(unittest.TestCase):
             parse(reply(result, False), RAW, body)
 
     def test_live_clock_ignores_empty_frames_and_keepalives(self):
-        from unittest.mock import patch
-        from .validate_live import timed_stream
-
         head = dict(model=BASE, id="x", created=1, object="text_completion", usage=None)
         frames = [
             dict(head, choices=[dict(index=0, text=text, finish_reason=None, logprobs=None)])
@@ -208,6 +245,68 @@ class WireTest(unittest.TestCase):
         with self.assertRaises(Violation):
             timed_stream(call, {})
 
+    def test_live_full_window_replay(self):
+        n, budget = CAP - 40, 40
+        seen = []
+
+        def call(path, body):
+            self.assertEqual(path, RAW)
+            self.assertEqual((body["model"], len(body["prompt"]), body["max_tokens"]), (BASE, n, budget))
+            self.assertTrue(body["stream"] and body["stream_options"]["include_usage"])
+            cached = n if seen else 0
+            seen.append(cached)
+            head = dict(model=BASE, id=str(cached), created=1, object="text_completion", usage=None)
+            text = "PINE-7429 LIME-5631 RUBY-2087"
+            delta = dict(index=0, text=text, finish_reason=None, logprobs=None)
+            stop = dict(delta, text="", finish_reason="length")
+            t = dict(TIMINGS, cache_n=cached, prompt_n=n - cached, predicted_n=budget)
+            u = dict(usage(), prompt_tokens=n, completion_tokens=budget, total_tokens=CAP)
+            u["prompt_tokens_details"] = dict(cached_tokens=cached, cache_write_tokens=n - cached)
+            frames = [
+                dict(head, choices=[delta]),
+                dict(head, choices=[stop], timings=t),
+                dict(head, choices=[], timings=t, usage=u),
+            ]
+            return reply(records(frames))
+
+        ids = (array.array("i", [32]) * n).tobytes()
+        with (
+            patch("checks.validate_live.Path.read_bytes", return_value=ids),
+            patch("checks.validate_live.record"),
+        ):
+            archive(call, n, budget)
+        self.assertEqual(seen, [0, n])
+
+    def test_idle_memory_drift_after_image(self):
+        caller = threading.current_thread()
+        before = [[17, 25999], [17, 26999]]
+        snapshots = iter([before, [[17, 25999], [17, 27000]]])
+
+        def memory():
+            return next(snapshots) if threading.current_thread() is caller else before
+
+        def call(path, body):
+            image = body["messages"][0]["content"][0]["image_url"]["url"]
+            self.assertEqual(path, CHAT)
+            self.assertEqual((image, body["cache_prompt"]), ("data:image/png;base64,eA==", False))
+            u = dict(usage(), prompt_tokens=147, completion_tokens=1, total_tokens=148)
+            u["prompt_tokens_details"] = dict(cached_tokens=0, cache_write_tokens=0)
+            t = dict(TIMINGS, cache_n=0, prompt_n=147, predicted_n=1, prompt_ms=1)
+            message = dict(role="assistant", content="")
+            choice = dict(index=0, message=message, finish_reason="length", logprobs=None)
+            result = dict(
+                id="c", model=BASE, object="chat.completion", usage=u, timings=t, choices=[choice]
+            )
+            return reply(result, False)
+
+        with (
+            patch("checks.validate_live.Path.read_bytes", return_value=b"x"),
+            patch("checks.validate_live.memory", side_effect=memory),
+            patch("checks.validate_live.record"),
+            self.assertRaisesRegex(Violation, "idle GPU allocation"),
+        ):
+            check_images(call)
+
     def test_responses_completed_and_incomplete(self):
         for partial in (True, False):
             frames = response_frames(partial)
@@ -221,7 +320,7 @@ class WireTest(unittest.TestCase):
 
     def test_responses_integrity(self):
         request = stream(RESP, responses("x", max_output_tokens=8))
-        for index, patch in [
+        for index, change in [
             (4, {"sequence_number": 0}),
             (5, {"text": "changed"}),
             (9, {"item_id": "c"}),
@@ -229,7 +328,7 @@ class WireTest(unittest.TestCase):
             (12, {"output_index": 0}),
         ]:
             frames = response_frames()
-            frames[index].update(patch)
+            frames[index].update(change)
             with self.assertRaises(Violation):
                 parse(reply(records(frames, True)), RESP, request)
         partial = response_frames(True)

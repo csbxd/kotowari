@@ -338,6 +338,18 @@ class Suite:
         self.ask("singleton", RAW, dict(body, prompt=[body["prompt"]])).same(full)
         # Choose an observed, whole-token stop that spans two consecutive tokens.
         tokens = full.logs["tokens"]
+        legacy = dict(body, n_probs=body["logprobs"])
+        del legacy["logprobs"]
+        old = self.pair("legacy", RAW, legacy)
+        entries = old.logs["content"][: len(tokens)]
+        check(
+            old.answer == full.answer
+            and old.finish == full.finish
+            and old.generated == full.generated
+            and [t["token"] for t in entries] == tokens
+            and [t["logprob"] for t in entries] == full.logs["token_logprobs"],
+            "legacy and standard probabilities disagree",
+        )
         for i in range(1, len(tokens) - 1):
             prefix, stop = "".join(tokens[:i]), "".join(tokens[i : i + 2])
             if prefix and stop and full.answer.find(stop) == len(prefix) and full.answer.startswith(prefix):
