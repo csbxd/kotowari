@@ -233,9 +233,11 @@ python -m checks.native_text_coverage validation/hf/code validation/merged/code 
 `binding=native_digest`。
 
 随后使用完整原生摘要、动态库文件和双卡原始记录复查上述四个样本，完整前向与
-同输入差异数均和表中一致。这四份线性报告仍为 `fp32_only`，另外复查的 8 token
+同输入差异数均和表中一致。该轮四份线性报告使用 `fp32_only`，同时复查的 8 token
 窄矩阵报告也属于这一版。窄矩阵的 118,797 个同输入差异均可复现，独立前向仍有
 1,043,885 / 1,616,384 个 logits 位型不同。275 token 图文报告使用
 `paired_bf16_fp32`，覆盖所有位置的层内观测与最后 4 个位置的完整词表。
 同输入的 1,080,380 个差异均可复现，独立前向仍有 545,122 / 808,192 个 logits
 位型不同。
+
+[最新双卡验收](measurements.md)重新检查以上样本和首次越过滑窗的 2,049 位置输入。七例全部使用 `binding=native_digest` 和 `paired_bf16_fp32`，保留原生 BF16 结果与独立的 FP32 控制。

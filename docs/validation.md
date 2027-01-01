@@ -1,76 +1,146 @@
-# 精度与验证
+# 如何验证 Coder393 的数值与能力
 
-## 当前结论
+验收分成四个独立问题。权重能否逐位还原，算子的差异能否用规约顺序重放，跨请求缓存和投机验证是否改变同一目标的结果，以及客户端传入的信息是否正确进入模型。任何一项都不能代替其他项。
 
-目标是复现官方 BF16 计算图，只允许浮点规约顺序导致的差异。当前版本仍有已知偏差。以下三种检查的结论需要分开使用。
+实测数据、差异数量与样本边界见[双卡验证记录](measurements.md)。
 
-| 检查 | 能说明什么 | 不能据此断言什么 |
-|---|---|---|
-| [权重往返](../cuda/codec.cuh) | 加载时解码得到的 BF16 位型与原始分片是否相同 | 每个前向算子都实现正确 |
-| [同一执行器的对照](../scripts/verify.sh) | 开关权重打包能否在固定输入下逐位复现 logits | 两个路径共有的错误不存在 |
-| [独立稠密前向](../checks/reference.py) | 未分片实现与双卡执行器在固定输入上的偏差 | 所有差异都由浮点规约引起 |
+## 参考与判定
 
-### 待对齐的计算
+基准为[发布者的 Coder393 BF16](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink/tree/3e1508a670e83a619ee9b7d932455bfc4b752ede/BF16)及该目录的配置、分词器、模板、图像和视频处理器。使用官方 Transformers 5.19.0 的 `MuseGlimmerForConditionalGeneration`，以原生 BF16 权重运行 eager 前向。参考进程按层装载原始张量以限制显存。详细版本与差异见[参考来源](native-provenance.md)。
 
-1. **入口归一化。** [Muse 参考实现](https://github.com/huggingface/transformers/blob/v5.19.0/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py) 先对 embedding 做无增益 RMSNorm，第 0 层再做一次带增益 RMSNorm。当前 [norm 内核](../cuda/ops.cuh) 直接使用首次归一化的结果乘增益。由于 epsilon 非零，第二次归一化可能改变结果。视觉特征进入文本主干处也需逐项核对。
-2. **残差精度。** 原生 BF16 路径在层间保留 BF16。当前普通版和 SP 版都保留 FP32 残差。关闭 SP 会跳过方向投影，但不会切换残差精度。稠密参考也沿用了 FP32 残差，必须另做原生路径对照。
-3. **注意力舍入。** [固定版本的 FlashAttention](https://github.com/Dao-AILab/flash-attention/blob/928cdea0aaa96ea99a366109cc64d4207a69b84d/csrc/flash_attn/src/flash_fwd_kernel.h#L352-L445) 在最终归一化前转换权重。稠密参考将已归一化的概率转换成 BF16，转换时点需要单独验证。
-4. **能力覆盖。** 当前服务只接收静态图片。原生视频输入和 32 GiB 主存限制下的满窗运行尚未验收。
+- **先保留端到端差异。** 两边独立计算，直接比较所有采集位置的位型，报告首处分歧、差异数量和词表覆盖。最终 logits 可以有位差，接近的余弦、NLL 和少量相同 token 均不能解释原因。
+- **只在可对齐的地方要求相同。** 逐观测点固定上游操作数，再执行官方算子。逐元素运算、掩码、位置、精度转换都必须一致。含规约的步骤，需保留原始 BF16 输入及乘积集合，明确重放分片、加和及舍入。实现见[归一化与 SP](native_text.md)、[注意力](attention-witness.md)和[线性层](linear-witness.md)。
+- **防止共有错误。** [张量采集](traces.md)区分直接观测和从累加器推导的值。后者需结合源码、独立控制计算和反例测试。参考与被测方使用同一组算子输入，不会把两边各自传播的差异当成下一步的新错误。
+- **失败即保留。** 直接比较器和逐点重放的退出码 1 表示确实观察到了差异。完整验证脚本只在这两个诊断步骤接受该返回值。后续必须把全部差异归入有证据的计算，缺失张量、非有限数、来源错配和未解释差异都会使验收失败。
+- **结论有限定范围。** 通过表示这些输入下的差异可逐项复现。它不能证明所有输入、驱动、编译器和第三方库实现都满足同一性质。改变 CUDA 版本、驱动、转换点、分块或库版本时必须重跑受影响的检查。
 
-对每个差异，应固定输入并定位第一个分歧张量，核查掩码、位置、增益、数据类型和舍入位置。只有在相同操作数上能由改变规约顺序解释的差异，才符合 [AGENTS.md](../AGENTS.md) 的数值要求。余弦相似度、NLL 和首选 token 命中率用于定位回归。
+## Rust 主机自检
 
-## 在无 GPU 环境检查接口
+从仓库根目录运行 `cargo test --locked`，只需 [Rust 主机依赖](../README.md#准备与构建)。这组测试使用 CPU 上的模拟工作进程，不需要权重、CUDA 或 Python。
 
-以下命令只需要服务端 Python 依赖，不需要模型文件。测试使用临时凭据和模拟的工作进程。
+若已有 Coder393 BF16 目录中的 `tokenizer.json` 和 `chat_template.jinja`，还可验证真实模板与词表。下面的 `render` 读取一行 JSON，输出提示的 token ID，不执行模型前向。
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m unittest checks.test_slot checks.test_service -v
+export KOTOWARI_MODEL_DIR="${KOTOWARI_MODEL_DIR:-$HOME/models/coder393/BF16}"
+cargo test --locked --lib -- --include-ignored \
+  --skip slot::gpu::acceptance --skip slot::step_scores::committed
+echo '{"model":"coder393","messages":[{"role":"user","content":"你好"}],"reasoning_effort":"low"}' |
+  cargo run --locked -- render --date 2026-01-01
 ```
 
-完整协议测试还需要模型目录下的分词器、Jinja 模板和系统字体 DejaVu Sans Mono Bold。先生成合成图片，再从仓库根目录运行测试。
+若已安装 rustfmt 和 Clippy，可运行 `cargo fmt --all -- --check` 与 `cargo clippy --locked --all-targets -- -D warnings`。
+
+## 准备参考环境
+
+完整核验需要将 `KOTOWARI_MODEL_DIR` 指向含全部分片的 BF16 发布目录，按 [README](../README.md) 构建。以下 Python 环境用于独立验证。使用 Linux x86-64 和支持当前 CUDA 工具链的 PyTorch wheel。示例中的测试目录须未被其他进程占用。
 
 ```bash
-.venv/bin/python -m checks.fixtures
-.venv/bin/python -m unittest discover -s checks -t . -v
+python3 -m venv refenv
+refenv/bin/python -m pip install -r checks/requirements-native.txt
+export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+export KOTOWARI_MODEL_DIR="${KOTOWARI_MODEL_DIR:-$HOME/models/coder393/BF16}"
+mkdir -p tests validation
+./target/release/kotowari verify > validation/checkpoint.json
+refenv/bin/python -m checks.prompts
+refenv/bin/python -m checks.needles
+refenv/bin/python -m checks.fixtures
 ```
 
-## 独占双卡的离线验证
+最后一步使用 DejaVu Sans Mono Bold 字体生成合成图片。日期敏感的样本固定了模板日期。在线请求仍使用实际日期。采集包含原文、完整内部张量和分数，请只使用公开或自造数据，在私有目录保存原始证据。
 
-先停止常驻服务。以下脚本会使用两张 GPU，重写本机 `tests/`、`validation/` 下的测试文件。只在需要重跑时执行。完整基准需要 `nvidia-smi` 和读取本机内核事件的权限，输出目录必须尚不存在。
+## CPU 参考对照
 
 ```bash
-./scripts/reproduce.sh validation/full
+CUDA_VISIBLE_DEVICES='' refenv/bin/python -m unittest \
+  checks.native_text_test checks.native_vision_test checks.test_compare_traces \
+  checks.test_reduce_attention checks.test_long_attention checks.harness_test \
+  checks.test_score_audit checks.test_linear_controls checks.test_linear_schedule \
+  checks.test_dense_head checks.test_vision_attention
+refenv/bin/python -m checks.compare_render --extended --model "$KOTOWARI_MODEL_DIR" --binary target/release/kotowari
+refenv/bin/python -m checks.media_parity --extended --model "$KOTOWARI_MODEL_DIR" --binary target/release/kotowari
+refenv/bin/python -m checks.native_video --preprocess-only --binary target/release/kotowari --out validation/video-pre
 ```
 
-脚本创建独立的 `refenv`，依次检查分组注意力、权重打包和稠密参考，再执行 100K 及 1M 预填充、检索和推理对照。满窗分支先填满 1,048,576 个位置，再恢复末块前的状态，重算末块前缀，为 128 个生成位置留出空间。
+没有 CUDA 时，独立注意力的一项设备对照会明确跳过。
 
-在上述步骤完成后，可继续检查 SP、多轮复用、固定随机流采样与视觉塔。
+## 形式化验证
 
 ```bash
-.venv/bin/python -m checks.fixtures
-SP=1 refenv/bin/python -m checks.reference
-refenv/bin/python -m checks.vision_reference cuda:0
-IMAGE=1 refenv/bin/python -m checks.reference
-./scripts/validate_gpu.sh
-IMAGE=1 TEACHER=1 refenv/bin/python -m checks.reference cpu
-.venv/bin/python -m checks.check_answer > validation/answer.json
-.venv/bin/python -m checks.archived_sp > validation/sp_changes.json
+python3 -m venv target/formal-venv
+target/formal-venv/bin/python -m pip install --no-deps -r formal/requirements.txt
+PYTHON=target/formal-venv/bin/python ./scripts/prove.sh
 ```
 
-[独立 CPU 对照](../checks/probe.py)读取已生成的短样本和实际权重，隔离入口归一化、softmax 舍入以及 SP 投影前转换的影响。可用 `refenv/bin/python -m checks.probe` 运行。[残差对照脚本](../checks/residual_ab.py)需要另行准备含 Transformers 5.19.0、PyTorch、NumPy 和 safetensors 的环境。它逐层读取文本权重，比较开启或关闭 SP 时的两种残差存储精度，尚未完成全量验收。
+验证器结合源码检查、符号执行、有限域穷举、Z3 和故意修改后的反例。需要 Rust 2024 与 C++17 编译器。请先装好固定的 FlashAttention 头文件，以便同时校验实际依赖。
 
-## 在线验证
+| 范围 | 核查内容 |
+|---|---|
+| [可逆存储](formal-codec.md) | BF16 位型、例外编码、布局与还原 |
+| [浮点计算图](formal-fp.md) | 相同规约接口下的逐元素计算、舍入、SP 开关及线程映射 |
+| [KV 与缓存](formal-cache.md) | 滑窗归纳、投机回退、缓存身份、工作区容量和位置边界 |
+| [采样](formal-sampling.md) | 在目标分数相同的前提下，随机字、惩罚计数和提交序列一致 |
+| [视觉](formal-vision.md) | 静态图与视频组的索引、时间配对、插值、窗口、投影和文本写入 |
 
-离线进程结束后再启动服务。以下测试在同一台 GPU 主机上运行，使用前面生成的图片和 100K 提示。执行期间请避免其他请求干扰前缀和显存断言。
+## 独占双卡验证
+
+先关闭占用双卡的服务，确认无其他计算任务。以下命令分别运行。最大图片的独立 16 头参考需要额外的主存临时区，详见[完整网格的检查方法](native-vision.md#最大网格与显存)。完整原生轨迹需要大量磁盘空间，2,049 个位置仅双卡、参考、合并三套原始值就超过 100 GiB。
 
 ```bash
-mkdir -p validation
-.venv/bin/python -m checks.validate_api > validation/api.jsonl
-.venv/bin/python -m checks.validate_live > validation/live.jsonl
+refenv/bin/python -m checks.native_ops --full-rope
+KOTOWARI_ATTENTION_GPU_TEST=1 refenv/bin/python -m unittest checks.test_reduce_attention checks.test_long_attention
+./scripts/verify.sh
+./scripts/verify_native.sh tests/code.bin validation/code
+./scripts/verify_native.sh tests/zh.bin validation/zh
+./scripts/verify_native.sh tests/reason.bin validation/reason
+./scripts/verify_native.sh tests/narrow.bin validation/narrow
+SP=1 ./scripts/verify_native.sh tests/code.bin validation/sp
+./scripts/verify_native.sh tests/visual.bin validation/visual tests/code.png
+./scripts/verify_native.sh tests/boundary.bin validation/boundary
+./scripts/verify_native.sh tests/aligned.bin validation/aligned
+refenv/bin/python -m checks.audit --native validation/code --native validation/sp
+refenv/bin/python -m checks.dense_head validation/aligned > validation/aligned-head.json
 ```
 
-默认地址为 `http://127.0.0.1:8081`，可用 `KOTOWARI_TEST_URL` 指向可信服务根地址。默认客户端凭据文件为 `~/.config/kotowari/client.key`，可通过 `KOTOWARI_CLIENT_KEY_FILE` 指定其他文件。
+`verify.sh` 比较同一执行器使用原始和可逆存储时的逐字节结果。每次 `verify_native.sh` 另行读取发布清单，验证实际文件、双卡累加器和两套 cuBLAS 控制结果。短提示保留每个位置的 202,048 个词表分数。超过 128 个位置时仍保留全部逐层值，默认只保留最后四行最终归一化和词表结果。可在启动前用 `TAIL` 设置 1 至 128。每轮都应使用新的输出目录。
 
-如果使用 OpenCode，可设置 `KOTOWARI_PROVIDER` 为已配置的提供商名称，再执行 `.venv/bin/python -m checks.validate_opencode > validation/opencode.jsonl`。完成离线和在线验证后，运行 `.venv/bin/python -m checks.audit` 核查本机记录。脚本中的数值容差只用于回归检查。
+验收 129 至 4,096 个位置的提示时，继续运行[全位置词表检查](dense-head.md)。该程序先复查已有主干证据，再从两侧各自留存的第 51 层输出起，逐行重放最终归一化、完整词表投影和软截断。所有已保留尾行都须与首次采集一致。整段原厂输出、按双卡分块的原厂输出、双卡结果和固定操作数后的局部差异分别报告。
+
+[图像验证](native-vision.md)另含 463 个视觉记录点和偏置舍入探针。视频参考使用一次完整的原生 `get_video_features()`，逐组核对 Rust 的帧、时间戳、网格、占位符、BF16 补丁与工作进程的归一化特征。
+
+```bash
+refenv/bin/python -m checks.native_video --device cuda:0 --binary target/release/kotowari \
+  --worker build/kotowari --out validation/clips
+VIDEO_DIR=validation/clips/bias72 ./scripts/verify_native.sh \
+  validation/clips/bias72/prompt.bin validation/video
+```
+
+## 缓存、投机解码与满窗
+
+```bash
+KOTOWARI_CHUNK=4096 KOTOWARI_FULL_SCORES=1 ./scripts/validate_gpu.sh
+refenv/bin/python -m checks.audit --slot validation/slot.json \
+  --require-full-scores --step-scores validation/step_scores.json
+CHUNK=8192 DRAFT_WIDTH=8 LINK_TILE=1024 ./scripts/bench.sh validation/bench
+```
+
+- [真实插槽](../src/slot/gpu.rs)比较冷启动与复用时的全词表、生成 ID、图像和视频替换、取消恢复及别名切换。检查 SP 回到普通版以及 SP 强度为零时，普通版的完整分数保持不变。
+- [逐步对照](../src/slot/step_scores.rs)另启工作进程，读取每次真正提交给采样器的所有目标行，逐字节比较逐词和 DFlash-2，覆盖滑窗、4,096、8,192、65,536 分界以及发生拒绝的正温度请求。上述命令还要求使用 1,048,536 个输入位置做检索及 40 步续写，详细过程见[长提示对照](long-attention.md)。仅做短测时同时省略 `KOTOWARI_FULL_SCORES=1` 和 `--require-full-scores`。采集需传输大量分数，不能用来计时。
+- [性能基准](../scripts/bench.sh)需要 `nvidia-smi` 和读取内核事件的权限。先完整填入 1,048,576 个真实位置，再恢复最后一块之前的状态，重算末块前缀，独立测 1,048,448 输入加 128 输出。不得将这两段拼接成超过上下文上限的一次请求。比较 100K、1M 检索结果和多种投机宽度，核对权重校验、非有限数、GPU Xid 和内存事件。计时口径见[评估脚本](../checks/assess.py)。脚本默认要求独占，按两秒间隔检查其他 GPU 计算进程。专门测共享负载时可传 `KOTOWARI_BENCH_EXCLUSIVE=0`。
+
+## HTTP 与客户端
+
+使用隔离的本机测试服务和一次性凭据，确保没有其他客户端。探针会替换插槽内的前缀，发送中断请求并触发排队上限。请勿与上面的独占测试同时运行。
+
+```bash
+export KOTOWARI_TEST_URL=http://127.0.0.1:18081
+export KOTOWARI_CLIENT_KEY_FILE="$HOME/.config/kotowari/test.key"
+refenv/bin/python -m checks.harness --url "$KOTOWARI_TEST_URL" \
+  --key-file "$KOTOWARI_CLIENT_KEY_FILE" --out validation/http.json
+refenv/bin/python -m checks.audit --api validation/http.json
+refenv/bin/python -m checks.validate_api > validation/aliases.jsonl
+refenv/bin/python -m checks.validate_live --full > validation/live.jsonl
+```
+
+[协议用例](../checks/harness.py)检查流式与非流式结果、工具调用、图像和视频、显式错误、客户取消、队列、缓存用量及 OpenCode 与 Codex 的请求形状。实际 OpenCode 可用 `KOTOWARI_PROVIDER` 指定已有提供商后运行 `refenv/bin/python -m checks.validate_opencode`。客户端探针与算子重放是两套独立的验收。
+
+旧客户选择 `n_probs` 时返回逐 token 的 `content` 对象。原生文本续写的 `logprobs` 则使用并列数组。别名测试比较全可见样本的两种分数，另测同时到来的两种模型请求、流式工具回放和客户端中断。完整服务测试开启 `--full` 后会发起长图文请求和 1,048,536 个提示位置的冷、热检索。客户端首字时间从开始发送请求算到第一段非空文本，不把保活注释或空帧算作生成。显存采样在独立的视觉阶段进行。

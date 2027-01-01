@@ -1,31 +1,33 @@
 # kotowari
 
-双卡 CUDA 推理引擎，专用于 [Muse-Glimmer-1.5-30B-Coder393-EfficientThink](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink)。目标机器为两张各 32 GB 的 RTX 4080 SUPER，使用单进程张量并行和单槽请求队列。
+双 RTX 4080 SUPER（每卡 32 GB）的 [Muse-Glimmer-1.5-30B-Coder393-EfficientThink](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) 推理引擎。**Rust 主机 + CUDA 工作进程**。模型准备、图像预处理、对话模板、采样和 HTTP 服务均可在没有 Python 的机器上运行。
 
-- `coder393` 和 `coder393-sp` 共用一套 BF16 权重与 KV 存储，按变体和投影强度隔离前缀。
-- 总上下文上限为 **1,048,576 tokens**，包含图片、提示词和生成预算。39 层滑窗注意力保留 2,048 个位置，13 层全局注意力覆盖完整上下文。
-- 50 层视觉塔从锁页主存逐层换入，复用已有工作区。接口接受内联 PNG、JPEG 和 WebP 静态图。
-- 通过 OpenAI 兼容接口提供流式输出、思考内容、工具调用、DFlash-2 和多轮前缀复用。
+- `coder393` 和 `coder393-sp` 共用一套主权重、视觉塔和 KV 池。按变体、投影强度、图像和缓存命名空间隔离请求。
+- 总预算 **1,048,576 tokens**，含图像、提示和生成。39 层使用 2,048 滑窗，13 层全局注意力覆盖整个提示。
+- 50 层 BF16 视觉塔按层从锁页主存传入已有工作区。支持 PNG、JPEG、WebP 内联截图、多图消息和按帧输入的视频。
+- 兼容 OpenAI Chat Completions、Completions 和无状态 Responses 的常用请求。支持工具调用、流式输出、推理通道、DFlash-2 和多轮前缀复用。
 
-> **精度状态**　权重压缩按位可逆。当前实现还没有通过原生 BF16 数值等价验收。两种变体都使用 FP32 残差，入口归一化和注意力舍入位置也有待对齐。完整视觉能力与 32 GiB 系统内存目标仍需验收。详见[精度与验证](docs/validation.md)。
+**数值约束优先。** 主干保持原生 BF16 残差和舍入边界，SP 只在投影内部使用 FP32。验收以发布者的 Coder393 BF16 权重运行 Transformers 5.19.0 为参考。浮点规约顺序仍可能改变 logits 和生成结果。已有验证不构成对任意输入及 GPU 指令的逐位等价保证。见[验证方法与边界](docs/validation.md)。
 
-## 构建
+## 准备与构建
 
-使用 Linux x86-64、支持双向 CUDA peer access 的两张 GPU、CUDA Toolkit、兼容的 C++17 编译器、Git、GNU Make 和 Python。已核对的构建环境为 CUDA 13.4、GCC 16 和 Python 3.14。
+Rust 主机需要 Rust 1.89 或更新版本（2024 版次）、C 编译器、pkg-config 和 libturbojpeg 3 开发包。克隆后可先用 `cargo test --locked` 在 CPU 上自检，无需权重、CUDA 或 Python。只下载词表和模板也能[核对分词和消息渲染](docs/validation.md#rust-主机自检)。
 
-准备原始 BF16 权重、匹配的 DFlash-2 草稿模型和[独立方向向量](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction)。当前加载器在启动时准备两个别名，因此普通版也需要方向文件。仓库只包含代码，不包含权重。
+完整构建使用 Linux x86-64、两张支持双向 CUDA peer access 的 32 GB 卡、CUDA Toolkit 13.4、C++17 编译器、GNU Make、Bash 和 Git。首次构建需要访问 Cargo 注册表和上游依赖。
+
+将 [Coder393 BF16 发布目录](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink/tree/3e1508a670e83a619ee9b7d932455bfc4b752ede/BF16) 及 [SP 方向文件](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction) 放在本机。当前构建同时准备两个别名。
 
 ```text
 ~/models/coder393/
 ├── BF16/
-│   ├── config.json
-│   ├── processor_config.json
-│   ├── tokenizer.json
-│   ├── chat_template.jinja
+│   ├── SHA256SUMS
+│   ├── config.json、configuration.json、processor_config.json、generation_config.json
+│   ├── tokenizer.json、tokenizer_config.json、chat_template.jinja
 │   ├── model.safetensors.index.json
 │   ├── model-*.safetensors
 │   └── DFlash-2/
 │       ├── config.json
+│       ├── LICENSE
 │       └── model.safetensors
 └── Muse-Glimmer-1.5-30B-refusal-direction.gguf
 ```
@@ -34,61 +36,44 @@
 git clone https://github.com/csbxd/kotowari.git
 cd kotowari
 ./build.sh
+./target/release/kotowari verify
+ldd build/kotowari | grep libcublas
 ```
 
-使用其他目录时，构建和运行都要设置 `KOTOWARI_MODEL_DIR` 与 `KOTOWARI_DIRECTION_FILE`。前者指向含 `config.json` 的 BF16 目录，路径不能包含空白字符。更换文件位置后重新运行 `./scripts/prepare_model.sh`。
+检查两份 cuBLAS 库都来自 `build/blas/`。若显示其他位置，检查 `LD_LIBRARY_PATH` 中是否有优先加载的同名库，见[视觉验证](docs/native-vision.md)。
 
-构建脚本创建 Python 虚拟环境、校验模型索引并编译 `build/kotowari`。FlashAttention 与 CUTLASS 的提交固定在 [prepare_cuda.sh](scripts/prepare_cuda.sh)。修改后的注意力头文件只写入本机的 `build/` 目录。
+使用其他路径时，在构建和运行前设置 `KOTOWARI_MODEL_DIR` 和 `KOTOWARI_DIRECTION_FILE`。模型目录指向含 `config.json` 的 BF16 目录，路径不能包含空白字符。更换模型目录后运行 `./scripts/prepare_model.sh`。完整的 `verify` 命令会按固定的发布者清单读取 23 个文件。systemd 服务每次启动前都做完整核验，再准备索引和方向文件。直接调用 CLI 时可单独执行上述核验。
+
+[CUDA 依赖](scripts/prepare_cuda.sh)固定 FlashAttention 与 CUTLASS 的版本。目标模型使用原生精度边界的注意力内核，草稿模型使用 FlashAttention。[数值库准备脚本](scripts/prepare_blas.sh)按摘要固定与参考环境一致的 NVIDIA cuBLAS 和 cuBLASLt 13.4.3.11。可设置 `KOTOWARI_CUBLAS_DIR` 指向已有的两份共享库，或让脚本用 curl 和 unzip 提取官方安装包。仓库不分发权重和第三方库文件。
 
 ## 运行
 
-离线 CLI 和服务各占用一整套双卡资源，同一时间只启动一种。
-
-### 离线文本
+从项目根目录启动。CLI 与服务各自占用一套双卡资源，同一时间只运行一种。
 
 ```bash
 ./run.sh --effort low --max-new 256 '用一句话解释二分查找。'
 ./run.sh --raw --spec off --max-new 128 'def binary_search(arr, target):'
-./run.sh --interactive
+./run.sh --alias coder393-sp --interactive
 ```
 
-交互模式常驻权重，每行独立推理。多轮对话请通过 HTTP 传入完整消息历史。
-
-### OpenAI 兼容服务
-
-首次启动时在配置目录创建本机凭据。下面的命令不会打印密钥或覆盖已有文件。
+如需 HTTP 服务，先将凭据放到 `~/.config/kotowari/api.key`。可以使用下列命令新建一个未使用过的密钥文件，已有文件不会被覆盖。
 
 ```bash
 mkdir -p "$HOME/.config/kotowari"
-(umask 077; python3 - <<'PY'
-from pathlib import Path
-import secrets
-
-path = Path.home() / ".config/kotowari/api.key"
-with path.open("x") as f:
-    f.write(secrets.token_hex(32) + "\n")
-PY
-)
-.venv/bin/python -m kotowari.server
+(umask 077; set -C; openssl rand -hex 32 > "$HOME/.config/kotowari/api.key")
+./target/release/kotowari serve
 ```
 
-默认监听 `127.0.0.1:8081`。加载和启动自检完成后，在另一个终端检查服务。
+服务在权重和视觉自检完成后监听 `127.0.0.1:8081`。另开终端运行 `curl -fsS http://127.0.0.1:8081/health`。客户端 Base URL 为 `http://127.0.0.1:8081/v1`。参数、工具回放与 systemd 用户服务见[服务指南](docs/service.md)。
 
-```bash
-curl -fsS http://127.0.0.1:8081/health
-```
+## 开发与审阅
 
-将客户端的 Base URL 设置为 `http://127.0.0.1:8081/v1`，选择 `coder393` 或 `coder393-sp` 并配置对应的 Bearer 凭据。请求示例和常驻运行方法见[服务指南](docs/service.md)。
-
-## 阅读源码
-
-| 路径 | 主要内容 |
+| 入口 | 内容 |
 |---|---|
-| [cuda/](cuda/) | BF16 编解码、双卡执行、注意力、草稿验证、视觉塔与工作进程 |
-| [kotowari/](kotowari/) | CLI、图像预处理、聊天模板、缓存计划与 HTTP 服务 |
-| [tools/](tools/) | 原始张量、偏移量、视觉配置与方向文件校验 |
-| [checks/](checks/) | CPU 单元测试、参考前向和服务集成检查 |
-| [scripts/](scripts/) | 构建、离线验证与长上下文基准 |
-| [deploy/](deploy/) | systemd 用户服务和配置示例 |
-
-[AGENTS.md](AGENTS.md) 记录项目目标和优先级。首批提交按当前实现的依赖关系重建，供逐步审阅。
+| [AGENTS.md](AGENTS.md) | 硬件限制、正确性和优化优先级 |
+| [src/](src/) | Rust 模型索引、图像、请求规范化、模板、缓存、HTTP 及命令行 |
+| [cuda/](cuda/) | 可逆权重存储、双卡计算、投机验证、视觉塔和工作进程 |
+| [formal/](formal/) | 源码级算术、位型、缓存可见性、采样与视觉排列证明 |
+| [checks/](checks/) | 真实 Coder393 参考、原始轨迹、规约归因与客户端回归 |
+| [协议研究](docs/protocol-research.md) · [缓存策略](docs/cache-research.md) | OpenCode、Codex 请求和上游推理框架的差异 |
+| [验证指南](docs/validation.md) · [双卡结果](docs/measurements.md) · [参考来源](docs/native-provenance.md) | 如何复现测试、辨别差异和判断证据范围 |
