@@ -1,6 +1,7 @@
 """Verify the needle responses and telemetry, never executing model output."""
 
 import ast
+import hashlib
 import json
 import math
 import re
@@ -77,6 +78,18 @@ gpuerr = [
 ]
 assert not gpuerr, gpuerr
 stats = (root / "stats").read_text().splitlines()
+settings = {}
+if (root / "settings").exists():
+    settings = dict(line.split("=", 1) for line in (root / "settings").read_text().splitlines())
+    assert settings["exclusive"] in ("0", "1")
+    assert int(settings["chunk"]) in (4096, 8192)
+    assert int(settings["draft_width"]) == int(perf[1]["width"])
+    assert f'communication tile={int(settings["link_tile"])}' in log
+    # Bind the live executable and every synthetic token stream at both ends of the run.
+    for item in (root / "inputs.sha256").read_text().splitlines():
+        digest, name = item.split("  ", 1)
+        assert name == "build/kotowari" or re.fullmatch("tests/[a-z0-9]+[.]bin", name)
+        assert hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest
 summary = []
 for rank in range(2):
     rows = [[float(i) for i in line.split(",")] for line in stats if line.startswith(f"{rank},")]
@@ -96,7 +109,16 @@ def vals(key):
     return [int(line.split()[1]) for line in stats if line.startswith(key + ":")]
 
 
+others = vals("OtherGpuClients")
+if settings:
+    assert others and len(others) == len(vals("MemAvailable"))
+    assert not max(others) or settings["exclusive"] == "0", "GPU contention during timed run"
+peak = root / "cgroup.peak"
 data = dict(
+    settings=settings,
+    gpu_client_samples=len(others),
+    max_other_gpu_clients=max(others, default=None),
+    cgroup_peak_bytes=int(peak.read_text()) if peak.exists() else None,
     loaded=sorted(weights, key=lambda r: r["rank"]),
     needles=reports,
     greedy_match=[80, 64, 128],
