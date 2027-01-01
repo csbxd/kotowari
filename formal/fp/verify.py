@@ -56,7 +56,10 @@ def engine_bindings(engine, attention, codec):
         "r.start(t);",
         "for (int i=0;i<52;i++) for (int ff=0;ff<2;ff++)",
         "if(ff) r.mlp(i,t,dst); else r.attn(i,pos,t,dst);",
-        "r.finish(i,ff,t);",
+        # DFlash reads the BF16 result after the FFN residual and optional SP.
+        "r.finish(i,ff,t); if (ff && record_features && i % 12 == 1) {"
+        "int off = max(0, t - 2048);"
+        "tap_feature<<<t - off, 256, 0, r.s>>>(r.x + off * H, r.d.feature, r.id, i / 12); }",
         "r.last(t,out);",
     )
     ordered(
@@ -277,7 +280,18 @@ int main() {
         print("DETECTED layout mutation", label)
 
 
-def check_mutants(folder, reference, ops, attention, codec, engine):
+def check_source_mutants(engine, attention, codec):
+    block = extract(engine, r"r\.finish\(i, ff, t\);\s+if \(ff && record_features.*?\n *}")
+    finish, taps = block.split(";", 1)
+    early = change(engine, block, f"{taps}\n{finish};")
+    try:
+        engine_bindings(early, attention, codec)
+    except ValueError as error:
+        if "r.finish(i,ff,t);" not in str(error):
+            raise
+        print("DETECTED DFlash capture before FFN residual and SP")
+    else:
+        raise ValueError("missed early DFlash feature capture")
     try:
         engine_bindings(engine, attention, change(codec, "__ldcs(hi)", "__ldcs(hi + 1)"))
     except ValueError as error:
@@ -286,6 +300,10 @@ def check_mutants(folder, reference, ops, attention, codec, engine):
         print("DETECTED shifted streaming-load source expression")
     else:
         raise ValueError("missed shifted high-word load")
+
+
+def check_mutants(folder, reference, ops, attention, codec, engine):
+    check_source_mutants(engine, attention, codec)
     # Temporary includes only. First accept a genuine regrouping of the
     # 13 terms per lane, then reject independent changes at disjoint cuts.
     loop = "for (int j = 0; j < ROW; j++)\n        sum +="
