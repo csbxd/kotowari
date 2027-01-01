@@ -35,6 +35,7 @@ from cache_source import (
     STAT_STEP,
     STORE_MASK,
     STRIPE,
+    SUM_BIAS,
     SWA_PAD,
     THREADS,
     TILE_FAR,
@@ -56,6 +57,7 @@ from cache_source import (
     G,
     H,
     V,
+    long_shape,
     prefill_events,
     verify_sources,
 )
@@ -81,7 +83,7 @@ def check(label, premises, goal, *, mutant=False):
             "patches previous packed skipped previous_other other_patches"
         )
         coords += z.BitVecs("shared_base vector_row vector_col", 32)
-        coords += z.Ints("part grid_y column begin end tile_begin tile")
+        coords += z.Ints("part grid_y warp column begin end tile_begin tile")
         coords += z.Ints("start image_rows at cover old_data new_data skip_items index staged")
         witness = ", ".join(f"{a}={model[a]}" for a in coords if model[a] is not None)
         print(f"counterexample: {label} ({witness})")
@@ -835,6 +837,138 @@ def split_size(n):
     return z.If(n <= 8192, 128, z.If(n <= 65536, 512, 2048))
 
 
+def long_denominator():
+    # gridDim.y counts aligned 4096-key stripes. The order in which CUDA
+    # schedules the CTAs is immaterial: only the logical indices matter.
+    ld = ceildiv(p + t, 16) * 16
+    count = ceildiv(ld, STRIPE)
+    y, thread, i, h = z.Ints("grid_y thread iteration head")
+    domain = [*ROW, p >= LONG, t <= 256, between(h, 0, HEADS)]
+    iterations = STRIPE // (THREADS * LANES)
+    row = j * HEADS + h
+
+    def reverse(x):
+        return count - SUM_BIAS - x
+
+    segment = reverse(y)
+    key = segment * STRIPE + (i * THREADS + thread) * LANES
+    written = row * count + segment
+    check(
+        "long sum launch inverse, whole packs and logical merge lane",
+        [*domain, between(y, 0, count), between(i, 0, iterations), between(thread, 0, THREADS)],
+        z.And(
+            count == ceildiv(p + t, STRIPE),
+            count <= THREADS,
+            between(segment, 0, count),
+            reverse(segment) == y,
+            segment == key / STRIPE,
+            # merge_stats reads part[row * count + threadIdx.x] for
+            # threadIdx.x in [0, count), independently of launch order.
+            written == row * count + key / STRIPE,
+            key % LANES == 0,
+            z.Implies(key < ld, key + LANES <= ld),
+            key % STRIPE / LANES == i * THREADS + thread,
+        ),
+    )
+    # Invert each logical column, including the final aligned padding.
+    pack = k % STRIPE / LANES
+    launch = reverse(k / STRIPE)
+    recovered = reverse(launch) * STRIPE + (pack / THREADS * THREADS + pack % THREADS) * LANES
+    check(
+        "long sum covers every score in its original reduction position",
+        [*domain, between(k, 0, ld)],
+        z.And(
+            between(launch, 0, count),
+            between(pack / THREADS, 0, iterations),
+            recovered + k % LANES == k,
+            reverse(launch) == k / STRIPE,
+        ),
+    )
+    check(
+        "writing the denominator by launch index reverses merge inputs",
+        [*domain, p == LONG, t == 1, j == 0, h == 0, y == 0],
+        row * count + y == written,
+        mutant=True,
+    )
+
+
+def long_fragment(tile, name, rows, cols, cta, wx, my):
+    # Invert score_tile's BF16 pairs and value_tile's FP32 store16.
+    # The cardinality equality rules out a second writer for any element.
+    r, col = z.Ints("fragment_row column")
+    mx = cols // wx // 16
+    warp = r / (16 * my) * wx + col / (16 * mx)
+    i, j = r / 16 % my, col / 16 % mx
+    lane = r % 8 * 4 + col % 8 / 2
+    pair = r % 16 / 8 + col % 16 / 8 * 2
+    y, x = warp / wx * my * 16, warp % wx * mx * 16
+    check(
+        f"long {tile} {name} warp, fragment and pair inverse",
+        [between(r, 0, rows), between(col, 0, cols)],
+        z.And(
+            rows * cols == cta * my * mx * 4 * 2,
+            between(warp, 0, cta // 32),
+            between(i, 0, my),
+            between(j, 0, mx),
+            between(lane, 0, 32),
+            between(pair, 0, 4),
+            y + i * 16 + lane / 4 + pair % 2 * 8 == r,
+            x + j * 16 + lane % 4 * 2 + pair / 2 * 8 + col % 2 == col,
+        ),
+    )
+
+
+def long_panels(tile, cta, keys, step, pv_rows, pv_step):
+    # Reconstruct every 16-byte producer vector and the corresponding
+    # ldmatrix source lane. packed_vectors proves the address XOR separately.
+    pad = 8 if tile == 128 else 0
+    index = z.Int("vector")
+    for name, rows, width in (
+        ("QK", tile + keys, step),
+        ("P", pv_rows, pv_step),
+        ("V", pv_step, DIM),
+    ):
+        pitch = width + pad
+        vectors = rows * width // LANES
+        r, col = index / (width // LANES), index % (width // LANES) * LANES
+        lane = r % 16 + col % 16 / LANES * 16
+        at = r * pitch + col
+        check(
+            f"long {tile} {name} shared panel",
+            [between(index, 0, vectors)],
+            z.And(
+                vectors % cta == 0,
+                index / cta < vectors // cta,
+                index / cta * cta + index % cta == index,
+                between(r, 0, rows),
+                col + LANES <= width,
+                at % LANES == 0,
+                at + LANES <= rows * pitch,
+                r / 16 * 16 + lane % 16 == r,
+                col / 16 * 16 + lane / 16 * LANES == col,
+                lane % 8 == r % 8,
+                # Packed arrays lie within the two proved pitch domains.
+                pad == 8 or (rows <= 128 and width in (64, DIM)),
+            ),
+        )
+    # Score fragments reuse QK storage with an independent padded pitch.
+    # A warp must not split a 16-head group when inactive warps exit.
+    r, col = index / (keys // LANES), index % (keys // LANES) * LANES
+    first = (index / 32 * 32) / (keys // LANES)
+    last = (index / 32 * 32 + 31) / (keys // LANES)
+    check(
+        f"long {tile} score reuse and whole-warp peak shuffle",
+        [between(index, 0, tile * keys // LANES)],
+        z.And(
+            tile * keys // LANES % cta == 0,
+            (tile + keys) * (step + pad) >= tile * (keys + 8),
+            r * (keys + 8) + col + LANES <= tile * (keys + 8),
+            first / HEADS == last / HEADS,
+            32 % (keys // LANES) == 0,
+        ),
+    )
+
+
 def long_attention():
     # Global sub-batch: p is Batch::past, t is Batch::rows. Even a wide
     # prefill may have a final batch of fewer than 17 query positions.
@@ -882,8 +1016,10 @@ def long_attention():
         )
         shapes = ((16, t == 1), (32, t == 2), (64, t >= 3)) if narrow else ((128, True),)
         for shape, eligible in shapes:
-            pv_rows = 64 if shape == 128 else shape
-            my = 1 if pv_rows == 16 else 2
+            cta, columns, qstep, wy, pv_rows, pv_step, wc, my = long_shape(shape)
+            long_fragment(shape, "QK", shape, columns, cta, cta // 32 // wy, shape // wy // 16)
+            long_fragment(shape, "PV", pv_rows, DIM, cta, wc, my)
+            long_panels(shape, cta, columns, qstep, pv_rows, pv_step)
             row0 = row / pv_rows * pv_rows
             y = (row % pv_rows) / (my * 16) * my * 16
             i = ((row % pv_rows) / 16) % my
@@ -892,12 +1028,24 @@ def long_attention():
                 f"long {shape} head groups",
                 [*batch, eligible],
                 z.And(
+                    columns == keys,
+                    qstep == 64,
+                    pv_step == step,
                     row / shape < ceildiv(m, shape),
                     row / pv_rows < ceildiv(m, pv_rows),
+                    y / (my * 16) * wc + wc <= cta // 32,
                     query == j,
                     row0 + y + 16 * i + h == row,
                 ),
             )
+            if shape == 32:
+                w = z.Int("warp")
+                check(
+                    "long 32-row PV assigning two row fragments per warp",
+                    [between(w, 0, cta // 32), w == 4],
+                    w / wc * 2 * 16 < pv_rows,
+                    mutant=True,
+                )
         selected = z.And(between(k, 0, ld), score_pack + k % LANES < end)
         check(
             f"long {mode} causal and padding",
@@ -1033,30 +1181,30 @@ def attention_storage():
     )
 
 
-def packed_vectors():
+def packed_vectors(pitch):
     # panel() permutes BF16 column offsets. load16() instead XORs an
     # absolute 32-bit shared byte address. Covers both ldmatrix variants.
     base, r, col = z.BitVecs("shared_base vector_row vector_col", 32)
     bounds = [
         z.URem(base, SM_ALIGN) == 0,
-        z.ULE(base, 2**32 - 128 * DIM * 2),
+        z.ULE(base, 2**32 - 128 * pitch * 2),
         z.ULT(r, 128),
-        z.ULT(col, DIM),
+        z.ULT(col, pitch),
         z.URem(col, LANES) == 0,
     ]
     dst = col ^ ((r & STORE_MASK) * LANES)
-    written = base + 2 * (r * DIM + dst)
+    written = base + 2 * (r * pitch + dst)
     element = z.BitVec("element", 32)
     physical = z.LShR(written + 2 * element - base, 1)
-    row = z.UDiv(physical, DIM)
-    decoded = z.URem(physical, DIM) ^ ((row & STORE_MASK) * LANES)
+    row = z.UDiv(physical, pitch)
+    decoded = z.URem(physical, pitch) ^ ((row & STORE_MASK) * LANES)
     check(
-        "packed 16-byte vector inverse and half-row isolation",
+        f"packed pitch {pitch} vector inverse and 64-column isolation",
         [*bounds, z.ULT(element, LANES)],
         z.And(
             row == r,
             decoded == col + element,
-            z.ULE(dst + LANES, DIM),
+            z.ULE(dst + LANES, pitch),
             z.LShR(dst, 6) == z.LShR(col, 6),
             z.URem(written, 16) == 0,
         ),
@@ -1065,11 +1213,11 @@ def packed_vectors():
     # and right eight-element vectors, respectively.
     y, x = r & ~15, col & ~15
     lane = (r & 15) + z.LShR(col & 15, 3) * 16
-    dense = base + 2 * ((y + (lane & 15)) * DIM + x + z.LShR(lane, 4) * LANES)
+    dense = base + 2 * ((y + (lane & 15)) * pitch + x + z.LShR(lane, 4) * LANES)
     loaded = dense ^ ((lane & LOAD_MASK) << LOAD_SHIFT)
-    check("packed load16 Q/K/V matches panel store", bounds, z.And(z.ULT(lane, 32), loaded == written))
+    check(f"packed pitch {pitch} load16 matches store", bounds, z.And(z.ULT(lane, 32), loaded == written))
     check(
-        "omitting packed load address XOR",
+        f"omitting packed pitch {pitch} load address XOR",
         [*bounds, base == 0, r == 1, col == 0],
         dense == written,
         mutant=True,
@@ -1432,7 +1580,9 @@ def main():
     shared_buffers()
     attention_storage()
     long_attention()
-    packed_vectors()
+    long_denominator()
+    for pitch in (64, DIM):
+        packed_vectors(pitch)
     streaming_prefill()
     draft_mask()
 

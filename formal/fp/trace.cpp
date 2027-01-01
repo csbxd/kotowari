@@ -331,10 +331,15 @@ void long_attention() {
     gridDim.y = segments;
     for (int j = 0; j < segments; ++j) {
         blockIdx.y = j;
-        partition = "s" + to_string(j);
+        // sum_logits maps CTA j to this logical 4096-key stripe.
+        partition = "s" + to_string(segments - 1 - j);
         launch("long", threads, threads, [&] { sum_logits(data.data(), batch, &stats, part.data()); });
     }
     partition.clear();
+    // Identify the physical slots before flattening the merge. A permutation
+    // preserves the multiset but could silently change the FP32 addition tree.
+    for (int i = 0; i < segments; ++i)
+        part[i] = Expr("slot" + to_string(i) + "(" + part[i].term + ")");
     launch("long", threads, threads, [&] { merge_stats<false>(&stats, part.data(), segments); });
     for (int key = 0; key < end; key += lanes) {
         Pack a = read8(data.data() + key), p;
@@ -350,6 +355,7 @@ void long_attention() {
 }
 #include "prefill.hpp"
 #include "panel.hpp"
+#include "long_layout.hpp"
 #include "schedule.hpp"
 #include "mv.hpp"
 int main() {
@@ -426,6 +432,7 @@ int main() {
     long_attention();
     replay::trace();
     panel_map::check();
+    long_layout::check();
     for (int strength : {0, 1})
         for (int rows : {1, 17})
             dispatch::Rank{}.run(strength, rows);

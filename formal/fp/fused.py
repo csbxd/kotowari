@@ -8,7 +8,7 @@ import re
 from hashlib import sha256
 from itertools import product
 
-LAYOUT = "c3c0edfa5e561e457060ef01eea1e061658ad71996802b65c27c216aa3efabd3"
+LAYOUT = "9c48eaecce6e28b7347f254356a073d66ff8d2a1bf10ff10d109bccc2a15e66d"
 
 
 def fragments():
@@ -44,20 +44,56 @@ def tile(rows, cols, warps, wx, my, mx):
         raise ValueError(f"incomplete or repeated MMA tile at {rows} x {cols}")
 
 
+def bind(source, folder, extract):
+    """Compile the real predicates, panel dimensions and vector permutations."""
+    (folder / "long_shape.inc").write_text(extract(source, r"template <int Rows> struct Shape .*?\n};"))
+    (folder / "long_schedule.inc").write_text(extract(source, r"inline void long_attention\(.*?\n}"))
+    for name, labels in (("score", ["qk"]), ("value", ["v", "p"])):
+        kernel = extract(source, rf"__global__ void {name}_tile\(.*?\n}}")
+        decls = extract(kernel, r"    constexpr int .*?(?=\n    __shared__)")
+        stores = re.findall(r"int dst = [^;]+;", kernel)
+        for key, store in zip(labels, stores, strict=True):
+            decls += f"\nauto {key} = [](int r, int col) {{ {store} return dst; }};"
+        (folder / f"long_{name}_shape.inc").write_text(decls)
+        if name == "score":
+            outer = extract(kernel, r"for \(int off = [^)]+\)")
+            inner = extract(kernel, r"for \(int d = 0; [^)]+\)")
+            (folder / "long_channels.inc").write_text(f"{outer}\n    {inner}\n")
+
+
 def check(source):
     # The asm and integer-address expressions below are translated by hand.
     # Reject any unreviewed change before evaluating these obligations.
     cleaned = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.DOTALL)
     if sha256("".join(cleaned.split()).encode()).hexdigest() != LAYOUT:
         raise ValueError("review cuda/native_long.cuh against the fragment and reduction proofs")
+    # The y launch order is independent of reduction order. Require both
+    # read and write to use the same stripe index in the captured source.
+    denominator = source.split("__global__ void sum_logits(", 1)[1].split("\n}", 1)[0]
+    for expr in (
+        "int segment = gridDim.y - 1 - blockIdx.y;",
+        "int key = segment * stripe +",
+        "part[row * gridDim.y + segment] = sum;",
+    ):
+        if denominator.count(expr) != 1:
+            raise ValueError("asymmetric long stripe dispatch")
+    for count in range(1, 257):
+        slots = [count - 1 - y for y in range(count)]
+        if sorted(slots) != list(range(count)) or any(slots[slots[y]] != y for y in range(count)):
+            raise ValueError("not a permutation of denominator stripes")
     fragments()
     for rows in (16, 32, 64, 128):
-        cta, keys, step, pv, inc = (256, 128, 64, 64, 32) if rows == 128 else (128, 64, 128, rows, 64)
+        cta = 128 if rows == 16 else 256
+        step = 64
+        keys, pv, inc = (128, 64, 32) if rows == 128 else (64, rows, 64)
+        # The CTA must cover all score and probability vectors.
+        if rows * keys % (8 * cta) or pv * inc % (8 * cta):
+            raise ValueError("incomplete score or probability write")
         wy = {16: 1, 32: 2, 64: 2, 128: 4}[rows]
         wx = (cta // 32) // wy
         tile(rows, keys, cta // 32, wx, rows // (16 * wy), keys // (16 * wx))
-        wc = 2 if rows == 64 else 4
-        tile(pv, 128, cta // 32, wc, 1 if pv == 16 else 2, 128 // (16 * wc))
+        wc = 4
+        tile(pv, 128, cta // 32, wc, 1 if pv <= 32 else 2, 128 // (16 * wc))
         for r, c in ((rows + keys, step), (rows, keys), (pv, inc), (inc, 128)):
             # The index th + i*cta owns one 8-value pack. The stat lookup
             # and the probability row use its same quotient by (inc/8).

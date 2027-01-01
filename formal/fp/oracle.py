@@ -327,7 +327,7 @@ class Model:
                 term = cuts[key].replace("dot", f"dot{i}")
                 self.facts[f"long.{field} {term}"] += 1
         self.facts.update(f"long.peak tile{i}" for i in range(17 * 64))
-        self.facts.update(f"long.denom s{i}denom" for i in range(17))
+        self.facts.update(f"long.denom slot{i}(s{i}denom)" for i in range(17))
         for path, stripes, start, end, stride in (
             ("short", 1, 0, 4096, 4096),
             ("local", 1, 3, 2051, 2064),

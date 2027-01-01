@@ -57,9 +57,9 @@ __device__ __forceinline__ void store16(float *m, int ld, const Accum16 &c) {
 // shared-memory footprint and leaves the MMA order over dim unchanged.
 template <int Rows> struct Shape {
     static_assert(Rows == 16 || Rows == 32 || Rows == 64 || Rows == 128);
-    static constexpr int block = Rows == 128 ? 256 : 128;
+    static constexpr int block = Rows == 16 ? 128 : 256;
     static constexpr int keys = Rows == 128 ? 128 : 64;
-    static constexpr int step = Rows == 128 ? 64 : 128;
+    static constexpr int step = 64;
     static constexpr int pv_rows = Rows == 128 ? 64 : Rows;
     static constexpr int pv_step = Rows == 128 ? 32 : 64;
 };
@@ -68,12 +68,13 @@ template <int Rows>
 __global__ void score_tile(const B *__restrict__ q, const B *__restrict__ k, B *__restrict__ score,
                            float *__restrict__ partial, Batch batch, int n) {
     constexpr int cta = Shape<Rows>::block, key_tile = Shape<Rows>::keys, step = Shape<Rows>::step;
-    constexpr int ld = step + 8, width = key_tile + 8;
+    constexpr bool packed = Rows != 128;
+    constexpr int ld = packed ? step : step + 8, width = key_tile + 8;
     constexpr int wy = Rows == 16 ? 1 : Rows == 128 ? 4 : 2, wx = (cta / 32) / wy;
     constexpr int my = Rows / (wy * 16), mx = key_tile / (wx * 16);
     static_assert(my * wy * 16 == Rows && mx * wx * 16 == key_tile);
     static_assert((Rows + key_tile) * ld >= Rows * width);
-    __shared__ __align__(32) unsigned short sm[(Rows + key_tile) * ld];
+    __shared__ __align__(128) unsigned short sm[(Rows + key_tile) * ld];
     int th = threadIdx.x, warp = th / 32, lane = th % 32;
     int row0 = blockIdx.x * Rows, key0 = blockIdx.y * key_tile;
     int m = batch.rows * heads, y = warp / wx * my * 16, x = warp % wx * mx * 16;
@@ -86,7 +87,8 @@ __global__ void score_tile(const B *__restrict__ q, const B *__restrict__ k, B *
             int row = r < Rows ? row0 + r : key0 + r - Rows;
             bool valid = row < (r < Rows ? m : n);
             const B *src = (r < Rows ? q : k) + (valid ? row : 0) * dim + off + col;
-            __pipeline_memcpy_async(sm + r * ld + col, src, 16, valid ? 0 : 16);
+            int dst = packed ? col ^ ((r & 7) * lanes) : col;
+            __pipeline_memcpy_async(sm + r * ld + dst, src, 16, valid ? 0 : 16);
         }
         __pipeline_commit();
         __pipeline_wait_prior(0);
@@ -96,10 +98,10 @@ __global__ void score_tile(const B *__restrict__ q, const B *__restrict__ k, B *
             Matrix16 a[my];
 #pragma unroll
             for (int i = 0; i < my; i++)
-                a[i] = load16<false>(sm + (y + i * 16) * ld + d, ld);
+                a[i] = load16<false, packed>(sm + (y + i * 16) * ld + d, ld);
 #pragma unroll
             for (int j = 0; j < mx; j++) {
-                Matrix16 b = load16<false>(sm + (Rows + x + j * 16) * ld + d, ld);
+                Matrix16 b = load16<false, packed>(sm + (Rows + x + j * 16) * ld + d, ld);
                 // Swap the two off-diagonal 8x8 quadrants to consume K.T.
                 unsigned tmp = b.x[1];
                 b.x[1] = b.x[2];
@@ -164,10 +166,13 @@ __global__ void merge_dot_peaks(float2 *stats, const float *partial, int count) 
 __global__ void sum_logits(const B *__restrict__ logits, Batch batch, const float2 *__restrict__ stats,
                            float *__restrict__ part) {
     int row = blockIdx.x;
+    // Visit the newest score stripes first. Write to the original stripe
+    // indices so merge_stats uses exactly the same FP32 reduction.
+    int segment = gridDim.y - 1 - blockIdx.y;
     float peak = stats[row].x, sum = 0;
 #pragma unroll
     for (int i = 0; i < stripe / (threads * lanes); ++i) {
-        int key = blockIdx.y * stripe + (i * threads + threadIdx.x) * lanes;
+        int key = segment * stripe + (i * threads + threadIdx.x) * lanes;
         if (key < batch.stride) {
             Pack p = read8(logits + row * batch.stride + key);
 #pragma unroll
@@ -177,7 +182,7 @@ __global__ void sum_logits(const B *__restrict__ logits, Batch batch, const floa
     }
     sum = block_reduce<false>(sum);
     if (!threadIdx.x)
-        part[row * gridDim.y + blockIdx.y] = sum;
+        part[row * gridDim.y + segment] = sum;
 }
 
 // Emit FP32 partials. Each 16x16 MMA sees BF16 probabilities after
@@ -188,14 +193,15 @@ __global__ void value_tile(const B *__restrict__ score, const B *__restrict__ v,
                            const float2 *__restrict__ stats, float *__restrict__ part, Batch batch, int n) {
     constexpr int Rows = Shape<Tile>::pv_rows, Step = Shape<Tile>::pv_step, cta = Shape<Tile>::block;
     constexpr int dcols = dim / lanes, pcols = Step / lanes;
-    constexpr int py = Step + 8, vy = dim + 8;
-    constexpr int wc = Tile == 64 ? 2 : 4;
-    constexpr int my = Rows == 16 ? 1 : 2, mx = dim / wc / 16;
+    constexpr bool packed = Tile != 128;
+    constexpr int py = packed ? Step : Step + 8, vy = packed ? dim : dim + 8;
+    constexpr int wc = 4;
+    constexpr int my = Rows <= 32 ? 1 : 2, mx = dim / wc / 16;
     constexpr int items = Rows * pcols / cta;
     static_assert(Rows == 16 || Rows == 32 || Rows == 64);
     static_assert((Rows / (16 * my)) * wc == cta / 32);
     static_assert((Rows * pcols) % cta == 0 && (Step * dcols) % cta == 0);
-    __shared__ __align__(32) unsigned short sp[Rows][py], sv[Step][vy];
+    __shared__ __align__(128) unsigned short sp[Rows][py], sv[Step][vy];
     int th = threadIdx.x, warp_id = th / 32, m = batch.rows * heads;
     int value_split = batch.narrow ? split_size(batch.past + 1) : stripe;
     int row0 = blockIdx.x * Rows, key0 = blockIdx.y * value_split;
@@ -213,7 +219,8 @@ __global__ void value_tile(const B *__restrict__ score, const B *__restrict__ v,
         for (int i = 0; i < Step * dcols / cta; ++i) {
             int t = th + i * cta, r = t / dcols, col = t % dcols * lanes;
             int src = key + r < n ? key + r : 0;
-            __pipeline_memcpy_async(&sv[r][col], v + src * dim + col, 16, key + r < n ? 0 : 16);
+            int dst = packed ? col ^ ((r & 7) * lanes) : col;
+            __pipeline_memcpy_async(&sv[r][dst], v + src * dim + col, 16, key + r < n ? 0 : 16);
         }
         __pipeline_commit();
 #pragma unroll
@@ -227,7 +234,8 @@ __global__ void value_tile(const B *__restrict__ score, const B *__restrict__ v,
                 for (int l = 0; l < lanes; ++l)
                     p.x[l] = probability(weight(float(a.x[l]), stat[i].x), stat[i].y);
             }
-            write8(reinterpret_cast<B *>(&sp[r][col]), p);
+            int dst = packed ? col ^ ((r & 7) * lanes) : col;
+            write8(reinterpret_cast<B *>(&sp[r][dst]), p);
         }
         __pipeline_wait_prior(0);
         __syncthreads();
@@ -236,10 +244,10 @@ __global__ void value_tile(const B *__restrict__ score, const B *__restrict__ v,
             Matrix16 a[my];
 #pragma unroll
             for (int i = 0; i < my; ++i)
-                a[i] = load16<false>(&sp[y + i * 16][k], py);
+                a[i] = load16<false, packed>(&sp[y + i * 16][k], py);
 #pragma unroll
             for (int j = 0; j < mx; ++j) {
-                Matrix16 b = load16<true>(&sv[k][x + j * 16], vy);
+                Matrix16 b = load16<true, packed>(&sv[k][x + j * 16], vy);
 #pragma unroll
                 for (int i = 0; i < my; ++i)
                     if (key + k < batch.end((row0 + y) / heads + i))

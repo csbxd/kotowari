@@ -212,6 +212,45 @@ def fused_indices():
     """Long global attention. Connect warp decisions to each output coordinate."""
     past, rows, j, h, key = z.Ints("past rows query head key")
     row, end = j * 16 + h, past + j + 1
+    # The inverse of sum_logits's grid reversal maps every visible key
+    # back to its former (stripe, thread, iteration, pack word) and slot.
+    length = past + rows
+    pitch = (length + 15) / 16 * 16
+    count = (pitch + 4095) / 4096
+    block = count - 1 - key / 4096
+    segment = count - 1 - block
+    lane, it = key / 8 % 256, key % 4096 / 2048
+    start = segment * 4096 + (it * 256 + lane) * 8
+    ordinal = it * 8 + key % 8
+    nxt = z.If(key % 8 < 7, key + 1, key + 2048 - 7)
+    prove(
+        "reversed denominator grid preserves logical slot, lane and addition order",
+        z.Implies(
+            z.And(65536 <= past, 1 <= rows, rows <= 256, length <= 1048576, 0 <= key, key < pitch),
+            z.And(
+                1 <= count,
+                count <= 256,
+                0 <= block,
+                block < count,
+                segment == key / 4096,
+                0 <= lane,
+                lane < 256,
+                0 <= it,
+                it < 2,
+                start + key % 8 == key,
+                start + 8 <= pitch,
+                z.Implies(
+                    z.And(ordinal < 15, nxt < pitch),
+                    z.And(
+                        nxt > key,
+                        nxt / 4096 == segment,
+                        nxt / 8 % 256 == lane,
+                        nxt % 4096 / 2048 * 8 + nxt % 8 == ordinal + 1,
+                    ),
+                ),
+            ),
+        ),
+    )
     valid = z.And(
         65536 <= past,
         past + rows <= 1048576,
@@ -227,7 +266,7 @@ def fused_indices():
         # A warp group covers my complete 16-head queries in value_tile.
         # All 32 lanes of an MMA use one common mask decision.
         pv_rows, step = (64, 32) if shape == 128 else (shape, 64)
-        my = 1 if pv_rows == 16 else 2
+        my = 1 if pv_rows <= 32 else 2
         row0 = row / pv_rows * pv_rows
         y = (row % pv_rows) / (my * 16) * my * 16
         i = (row / 16) % my

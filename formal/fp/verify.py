@@ -124,7 +124,7 @@ def engine_bindings(engine, attention, codec):
     return re.sub(r"<<<.*?>>>", "", "\n".join(methods), flags=re.DOTALL)
 
 
-def compile_trace(folder, ops, attention, codec, engine, *, early_pv=False):
+def compile_trace(folder, ops, attention, codec, engine, *, mutate_schedule=False):
     (folder / "engine.inc").write_text(engine_bindings(engine, attention, codec))
     (folder / "mv.inc").write_text(extract(codec, r"template <int T, bool Pack>.*?\n}"))
     # Keep device function bodies intact. Extract synchronization primitives
@@ -145,11 +145,15 @@ def compile_trace(folder, ops, attention, codec, engine, *, early_pv=False):
     softmax = extract(attention, r"enum Pass .*?template <bool Max> __global__ void merge_stats\(.*?\n}")
     long_path = (ROOT / "cuda/native_long.cuh").read_text()
     fused.check(long_path)
+    fused.bind(long_path, folder, extract)
     prefill.bind((ROOT / "cuda/native_prefill.cuh").read_text(), long_path, folder, extract)
-    if early_pv:
-        # Mutate the captured decision, not the source digest or oracle.
+    if mutate_schedule:
+        # Mutate only the captured programs after their digest checks.
         selector = folder / "replay_run.inc"
         selector.write_text(change(selector.read_text(), "segments <= 64", "segments < 64"))
+        long_path = change(
+            long_path, "part[row * gridDim.y + segment] = sum;", "part[row * gridDim.y + blockIdx.y] = sum;"
+        )
     softmax += "\n" + extract(
         long_path, r"__global__ void merge_dot_peaks\(.*?__global__ void sum_logits\(.*?\n}"
     )
@@ -215,43 +219,73 @@ def change(source, old, new):
     return source.replace(old, new)
 
 
-def check_panel_mutants(folder):
-    # Run just the panel interpreter on modified copies of the real
+def check_layout_mutants(folder):
+    # Run just the layout interpreters on modified copies of the real
     # expressions. A compilation error or arbitrary exception cannot pass.
     harness = r"""
 #include <stdexcept>
 #include <string>
+#include <vector>
 #define __device__
+#define __global__
 #define __forceinline__ inline
-struct { int x; } threadIdx;
+struct { int x; } blockIdx, blockDim, threadIdx;
 namespace native_attn { constexpr int dim = 128, lanes = 8, heads = 16; }
 #include "panel.hpp"
+#include "long_layout.hpp"
+#include "mv.hpp"
 int main() {
     try {
         panel_map::check();
+        long_layout::check();
+        narrow::check<2>(2048);
     } catch (const std::runtime_error &e) {
-        return std::string(e.what()) == "panel store/load coordinate mismatch" ? 0 : 2;
+        return std::string(e.what()) == EXPECTED ? 0 : 2;
     }
     return 1;
 }
 """
     exe = folder / "bad-panel"
     compiler = [os.environ.get("CXX", "c++"), "-std=c++17", "-I", str(HERE), "-I", str(folder)]
-    for label, old, new in (
-        ("q_load", "load16<false, true>", "load16<false, false>"),
-        ("v_load", "load16<true, true>", "load16<true, Step != 16>"),
-        ("prefetch", "(1 - cur)", "cur"),
+    prefill_error = "panel store/load coordinate mismatch"
+    for label, old, new, reason in (
+        ("replay_q_load", "load16<false, true>", "load16<false, false>", prefill_error),
+        ("replay_v_load", "load16<true, true>", "load16<true, Step != 16>", prefill_error),
+        ("replay_prefetch", "(1 - cur)", "cur", prefill_error),
+        ("long_channels", "d += 16", "d += 32", "long QK contraction order changed"),
+        ("long_score_shape", "(r & 7)", "(r & 3)", "long panel coordinate mismatch"),
+        ("long_value_shape", "mx = dim / wc / 16", "mx = dim / wc / 32", "unexpected long PV shape"),
+        ("long_schedule", "batch.rows == 2", "batch.rows == 3", "incorrect long dispatch"),
+        (
+            "mv",
+            "item(a, j), item(v, j)",
+            "item(a, j ^ 2), item(v, j ^ 2)",
+            "mv FMA operands or order changed",
+        ),
     ):
-        path = folder / f"replay_{label}.inc"
+        path = folder / f"{label}.inc"
         actual = path.read_text()
         path.write_text(change(actual, old, new))
-        subprocess.run([*compiler, "-x", "c++", "-", "-o", str(exe)], input=harness, text=True, check=True)
+        subprocess.run(
+            [*compiler, f'-DEXPECTED="{reason}"', "-x", "c++", "-", "-o", str(exe)],
+            input=harness,
+            text=True,
+            check=True,
+        )
         subprocess.run([str(exe)], check=True)
         path.write_text(actual)
-        print("DETECTED prefill panel mutation", label)
+        print("DETECTED layout mutation", label)
 
 
 def check_mutants(folder, reference, ops, attention, codec, engine):
+    try:
+        engine_bindings(engine, attention, change(codec, "__ldcs(hi)", "__ldcs(hi + 1)"))
+    except ValueError as error:
+        if "unsigned c = Streaming ?" not in str(error):
+            raise
+        print("DETECTED shifted streaming-load source expression")
+    else:
+        raise ValueError("missed shifted high-word load")
     # Temporary includes only. First accept a genuine regrouping of the
     # 13 terms per lane, then reject independent changes at disjoint cuts.
     loop = "for (int j = 0; j < ROW; j++)\n        sum +="
@@ -282,7 +316,13 @@ def check_mutants(folder, reference, ops, attention, codec, engine):
         ops = change(ops, old, new)
     attention = change(attention, "B(numerator / denom)", "B(float(B(numerator)) / denom)")
     engine = change(engine, "ff && i > 0 && control != 0", "ff && i > 1 && control != 0")
-    broken = compile_trace(folder, ops, attention, codec, engine, early_pv=True)
+    broken = compile_trace(folder, ops, attention, codec, engine, mutate_schedule=True)
+    # A reversed write still contains every term. Only stripe 8 of 17
+    # retains its correct destination. The other 16 must be detected.
+    lost = {s for s in reference - broken if s.startswith("long.denom ")}
+    if lost != {f"long.denom slot{i}(s{i}denom)" for i in range(17) if i != 8}:
+        raise ValueError("missed a misplaced denominator stripe")
+    print("DETECTED 16 misplaced denominator stripes, unchanged center slot")
     rejected = {key.partition(".")[0] for key in reference - broken}
     expected = {stage for stage, *_ in faults} | {
         "aligned0",
@@ -303,7 +343,7 @@ def check_mutants(folder, reference, ops, attention, codec, engine):
     if expected - rejected:
         raise ValueError(f"undetected semantic mutations: {expected - rejected}")
     print("MUTATIONS accepted reversed reduction, rejected", ", ".join(sorted(expected)))
-    check_panel_mutants(folder)
+    check_layout_mutants(folder)
 
 
 def main():

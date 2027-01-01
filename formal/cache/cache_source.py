@@ -31,6 +31,7 @@ SWA_PAD = numbers(native, r"if \(local && !narrow && n == (\d+) && skip \+ ld <=
 SM_ALIGN = numbers(prefill, r"__align__\((\d+)\) unsigned short sm")
 STORE_MASK = numbers(prefill, r"col \^ \(\(r & (\d+)\) \* lanes\)")
 LOAD_MASK, LOAD_SHIFT = numbers(long_kernel, r"s \^= \(lane & (\d+)u\) << (\d+);")
+SUM_BIAS = numbers(long_kernel, r"int segment = gridDim.y - (\d+) - blockIdx.y;")
 PREFILL_WIDE_MIN, PREFILL_WIDE_START, PREFILL_MIN, PREFILL_START = numbers(
     native, r"if \(!local && \(\(t >= (\d+) && past >= (\d+)\) \|\| \(t >= (\d+) && past >= (\d+)\)\)\)"
 )
@@ -92,6 +93,52 @@ def check_packed_loads(source):
         ("true, true", "buf + (Step + t * 16) * dim + j * 16, dim"),
     ]:
         raise ValueError("review packed Q/K/V load sites")
+
+
+def long_shape(tile):
+    """Extract the launch and warp geometry used by score_tile and value_tile."""
+
+    def read(pattern):
+        return numbers(long_kernel, pattern)
+
+    one, single, multi = read(r"int block = Rows == (\d+) \? (\d+) : (\d+);")
+    wide, large, small = read(r"int keys = Rows == (\d+) \? (\d+) : (\d+);")
+    qstep = read(r"int step = (\d+);")
+    lo, wy_lo, hi, wy_hi, wy_mid = read(
+        r"int wy = Rows == (\d+) \? (\d+) : Rows == (\d+) \? (\d+) : (\d+),"
+    )
+    base, reduced = read(r"int pv_rows = Rows == (\d+) \? (\d+) : Rows;")
+    limit, wide_step, narrow_step = read(r"int pv_step = Rows == (\d+) \? (\d+) : (\d+);")
+    wc = read(r"int wc = (\d+);")
+    bound, my_lo, my_hi = read(r"int my = Rows <= (\d+) \? (\d+) : (\d+),")
+    rows = reduced if tile == base else tile
+    return (
+        single if tile == one else multi,
+        large if tile == wide else small,
+        qstep,
+        wy_lo if tile == lo else wy_hi if tile == hi else wy_mid,
+        rows,
+        wide_step if tile == limit else narrow_step,
+        wc,
+        my_lo if rows <= bound else my_hi,
+    )
+
+
+def check_long_loads(source):
+    # The shared byte-address proof must apply to both arrays of each MMA.
+    if (
+        re.findall(r"bool packed = (\w+) != (\d+);", source) != [("Rows", "128"), ("Tile", "128")]
+        or re.findall(r"__align__\((\d+)\)", source) != [str(SM_ALIGN)] * 2
+        or re.findall(r"int dst = packed \? col \^ \(\(r & (\d+)\) \* lanes\) : col;", source)
+        != [str(STORE_MASK)] * 3
+        or re.findall(r"load16<(\w+), packed>", source) != ["false", "false", "false", "true"]
+    ):
+        raise ValueError("review long Q/K/P/V layout")
+    if (
+        "int key = segment * stripe + (i * threads + threadIdx.x) * lanes;" not in source
+        or "part[row * gridDim.y + segment] = sum;" not in source
+    ):
+        raise ValueError("review long denominator stripe addressing")
 
 
 def verify_engine(source):
@@ -179,6 +226,13 @@ def verify_sources():
     if (CHUNK, CAP, RING, DK, DW, HISTORY) != (12288, 1048576, 2064, 512, 16, 2047):
         raise ValueError("review cache shape or position bounds")
     verify_engine(engine)
+    check_long_loads(long_kernel)
+    try:
+        check_long_loads(long_kernel.replace("+ segment] = sum;", "+ blockIdx.y] = sum;"))
+    except ValueError:
+        print("source guard rejected reversed denominator storage")
+    else:
+        raise RuntimeError("undetected reversed denominator storage")
     check_packed_loads(prefill)
     try:
         check_packed_loads(prefill.replace("load16<false, true>(sm", "load16<false, false>(sm"))
@@ -226,7 +280,7 @@ def verify_sources():
     )
     reviewed(
         "target attention indexing",
-        "441e79a59c4856b17e914e3367b22c7025a565f1cb57d92a5c4ae843eb5a0a64",
+        "2eb81d91e30a3dc6d10cc556f9b20947e2a8e1fe9285eb557782ff3b8de884c0",
         fragment(native, "constexpr int heads", "__device__ __forceinline__ float scaled"),
         native[native.index("__host__ __device__ constexpr int ceildiv") :],
         long_kernel,
