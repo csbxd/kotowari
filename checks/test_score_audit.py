@@ -148,6 +148,32 @@ class ScoreAudit(unittest.TestCase):
             with self.subTest(unexpected=field), self.assertRaises(ValueError):
                 audit.step_scores(data)
 
+    def test_state_trace_requires_all_bytes_and_actual_restoration(self):
+        scores = score_fixture()
+        record = dict(
+            test="state", passed=True, prompt=1048536, restored=[0, 1048536, 1040384, 1048536, 0],
+            bytes=dict(global_kv=13958111232, swa_kv=82427904, draft_kv=41943040, logits=808192),
+            bytes_per_state=14083290368, edited_prefix_bytes=13849591808,
+            changed_controls=["global_kv", "logits"], equal_pairs=[[0, 1], [2, 3], [2, 4]],
+        )
+        self.assertEqual(audit.state(record, scores)["compared_bytes"], 42249871104)
+        for k in record:
+            with self.subTest(missing=k), self.assertRaises(ValueError):
+                audit.state({a: b for a, b in record.items() if a != k}, scores)
+        for k in record["bytes"]:
+            sizes = record["bytes"].copy()
+            sizes[k] -= 1
+            with self.subTest(short=k), self.assertRaises(ValueError):
+                audit.state({**record, "bytes": sizes}, scores)
+        for replacement in (1, 0.0, False):
+            altered = record["restored"].copy()
+            altered[-1] = replacement
+            with self.subTest(hit=replacement), self.assertRaises(ValueError):
+                audit.state({**record, "restored": altered}, scores)
+        scores["cases"][-2]["serial_cached"] -= 4096
+        with self.assertRaises(ValueError):
+            audit.state(record, scores)
+
     def test_boundary_after_sixteen(self):
         for name, cutoff in (("stripe", 19), ("million", 16)):
             for seen in (cutoff, cutoff + 1):
@@ -167,6 +193,8 @@ class ScoreAudit(unittest.TestCase):
     def test_duplicate_options(self):
         for module, args in (
             (audit, ["--slot", "a", "--slot", "b"]),
+            (audit, ["--state", "a"]),
+            (audit, ["--state", "a", "--state", "b", "--step-scores", "c"]),
             (audit, ["--step-scores", "a", "--step-scores", "b"]),
             (metrics, ["--native", "a", "--native", "b", "--merged", "c"]),
             (metrics, ["--native", "a", "--merged", "b", "--merged", "c"]),

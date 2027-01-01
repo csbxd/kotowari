@@ -35,7 +35,19 @@ python -m checks.long_attention --compile-only build/check_long_attention.so
 for n in 12288 69632 1044480 1048536 1048537
 do
     python -m checks.long_attention "$cap/$n" --inventory > "$out/$n.inputs.json"
-    python -m checks.long_attention "$cap/$n" --expect "$out/$n.inputs.json" > "$out/$n.json"
+    rows=()
+    case "$n" in
+        1048536) for ((i=0; i<88; i++)); do rows+=(--row "$i"); done ;;
+        1048537) rows=(--row 0) ;;
+        *)
+            step=512
+            if [[ $n == 1044480 ]]; then step=128; fi
+            for ((i=0; i<4096; i+=step)); do
+                for j in 0 1 $((step/2)) $((step-1)); do rows+=(--row "$((i+j))"); done
+            done ;;
+    esac
+    python -m checks.long_attention "$cap/$n" "${rows[@]}" \
+        --expect "$out/$n.inputs.json" > "$out/$n.json"
 done
 python -m checks.long_attention "$cap/1048536" --t 8 > "$out/1048536-regroup8.json"
 for t in 1 8 17 128
@@ -60,7 +72,7 @@ done
 
 ## 采集实际长请求
 
-以下是离线专用诊断。准备发布文件和测试输入，确认双卡空闲。诊断目录必须事先不存在。程序仅在编译了采集代码且同时显式设置这两个环境变量时保存真实提示和各阶段数据。普通工作进程内不包含采集调用。
+以下是离线专用诊断。准备发布文件和测试输入，确认双卡空闲。诊断目录必须事先不存在。长注意力和缓存状态使用各自的显式采集开关，可以独立启用。只有采集构建会读取这些开关。长注意力轨迹包含实际提示及内部张量，请只用人工构造的输入。
 
 ```bash
 mkdir -p tests validation
@@ -68,9 +80,21 @@ refenv/bin/python -m checks.needles
 make build/kotowari-trace
 KOTOWARI_RUN_GPU_TESTS=1 KOTOWARI_CHUNK=4096 \
 KOTOWARI_FULL_SCORES=1 KOTOWARI_TRACE_ATTN="$PWD/validation/long-capture" \
+KOTOWARI_TRACE_STATE="$PWD/validation/long-state" \
 KOTOWARI_WORKER=build/kotowari-trace \
 cargo test --release --locked --lib -- --ignored --exact slot::step_scores::committed \
-    --nocapture --test-threads=1
+    --nocapture --test-threads=1 > validation/long-scores.log 2>&1
+grep '^{"test":"step_scores"' validation/long-scores.log > validation/long-scores.json
+refenv/bin/python -m checks.audit --step-scores validation/long-scores.json \
+    --require-full-scores --state validation/long-state/state.json
 ```
 
-本测试使用 1,048,536 个真实提示位置。先从冷缓存检索三个标记，逐步检查至自然 EOS 或 40 个 token 的预算。再换掉末 4,096 个输入位置，要求复用超过一百万个位置，完成 40 步代码续写并在第 16 步后仍有多行提交。两次均先逐词生成，再命中全部提示位置，以 DFlash 验证每步的全部 202,048 个词表项。第一个 token 由最后一个提示位置的 logits 产生。长注意力采集来自第一条冷请求，观测时会把大量数据写到主存和磁盘。请用[无采集构建](../scripts/bench.sh)测吞吐。
+本测试使用 1,048,536 个真实提示位置。先从冷缓存检索三个标记，逐步检查至自然 EOS 或 40 个 token 的预算。再换掉末 4,096 个输入位置，要求复用超过一百万个位置，完成 40 步代码续写并在第 16 步后仍有多行提交。两次均先逐词生成，再命中全部提示位置，以 DFlash 验证每步的全部 202,048 个词表项。最后对改尾提示禁用缓存，从第零个位置重新计算，和复用分支直接比较 40 个输出 ID 及每一行完整的目标分数。第一个 token 由最后一个提示位置的 logits 产生。长注意力采集来自第一条冷请求。请用[无采集构建](../scripts/bench.sh)测吞吐。
+
+### 复核实际缓存状态
+
+可选的 [状态检查器](../cuda/state_trace.cuh) 在上面五次预填充结束后、首次采样前读取两卡的持久化状态。它覆盖全部 13 个全局层的有效前缀、39 个滑窗层的整个 2,064 行环、5 个草稿层的整个 2,048 行环，分别检查 K 与 V，并核对主机端的完整首行 logits。不含未使用的全局 KV 尾部或已经消费的临时草稿特征缓冲。
+
+原始提示检查冷算与全命中，改尾提示检查部分命中与全命中、部分命中与冷算。改尾时，实际恢复点之前的全局 KV 必须保持逐字节相同，整段全局 KV 和 logits 则各自至少有一个字节改变。后两项检查用于排除误用同一提示的情况。
+
+只有显式设置 `KOTOWARI_TRACE_STATE`、两项测试开关且使用采集构建时才启用。使用本地磁盘目录，单份状态数据约 13.1 GiB，写时复制文件系统建议额外预留 28 GiB 空间。检查器在写数据前就移除临时文件的目录项，按 4 MiB 分段核对。最后只输出字节数、命中位置和比较关系。审核须同时提交 Rust 完整分数报告，单独的状态记录不足以说明生成已通过。

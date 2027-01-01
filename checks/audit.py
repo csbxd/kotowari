@@ -421,6 +421,39 @@ def step_scores(record, *, require_full=False):
     }
 
 
+def state(record, scores):
+    """Check the diagnostic worker's metadata against the actual restore positions."""
+    step_scores(scores, require_full=True)
+    cases = {c["case"]: c for c in scores["cases"]}
+    archive, edit = cases["retrieval"], cases["million"]
+    cut, n = edit["serial_cached"], edit["prompt"]
+    sizes = {
+        "global_kv": 2 * 13 * 2 * n * 128 * 2,
+        "swa_kv": 2 * 39 * 2 * 2064 * 128 * 2,
+        "draft_kv": 2 * 5 * 2 * 2048 * 512 * 2,
+        "logits": VOCAB * 4,
+    }
+    expected = {
+        "test": "state",
+        "passed": True,
+        "prompt": n,
+        "restored": [archive["serial_cached"], archive["draft_cached"], cut,
+                     edit["draft_cached"], edit["cold_cached"]],
+        "bytes": sizes,
+        "bytes_per_state": sum(sizes.values()),
+        "edited_prefix_bytes": 2 * 13 * 2 * cut * 128 * 2,
+        "changed_controls": ["global_kv", "logits"],
+        "equal_pairs": [[0, 1], [2, 3], [2, 4]],
+    }
+    # Compare canonical JSON, keeping booleans, floats and integer counts distinct.
+    require(
+        json.dumps(record, sort_keys=True) == json.dumps(expected, sort_keys=True),
+        "Mismatched full-context KV trace",
+    )
+    return dict(pairs=3, compared_bytes=3 * expected["bytes_per_state"],
+                edited_prefix_bytes=expected["edited_prefix_bytes"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="append", type=Path, default=[])
@@ -436,10 +469,13 @@ def main():
     parser.add_argument("--slot", action="append", type=Path, default=[])
     parser.add_argument("--api", action="append", type=Path, default=[])
     parser.add_argument("--step-scores", action="append", type=Path, default=[])
+    parser.add_argument("--state", action="append", type=Path, default=[])
     parser.add_argument("--require-full-scores", action="store_true", help="Require both 1M score cases")
     args = parser.parse_args()
     if any(len(paths) > 1 for paths in (args.slot, args.step_scores, args.api)):
         parser.error("Supply each of --slot, --api and --step-scores at most once")
+    if args.state and (len(args.state) != 1 or not args.step_scores):
+        parser.error("Supply --state once, together with --step-scores FILE")
     if args.require_full_scores and not args.step_scores:
         parser.error("--require-full-scores requires --step-scores FILE")
     if not (
@@ -461,9 +497,10 @@ def main():
     if args.api:
         report["api"] = api(read(args.api[0]))
     if args.step_scores:
-        report["step_scores"] = step_scores(
-            read(args.step_scores[0]), require_full=args.require_full_scores
-        )
+        scores = read(args.step_scores[0])
+        report["step_scores"] = step_scores(scores, require_full=args.require_full_scores)
+        if args.state:
+            report["state"] = state(read(args.state[0]), scores)
     print(json.dumps(report, indent=2, allow_nan=False))
 
 

@@ -3,6 +3,9 @@
 #include <random>
 #include <iomanip>
 #include <sstream>
+#ifdef KOTOWARI_TRACE
+#include "state_trace.cuh"
+#endif
 struct Candidate {
     double value;
     int id;
@@ -129,6 +132,9 @@ int worker() {
     vision::load();
     unordered_map<int, Checkpoint> cache;
     Sampler sampler;
+#ifdef KOTOWARI_TRACE
+    StateTrace state;
+#endif
     int variant = 0, forwarded = 0;
     cout << "ready" << endl;
     string cmd;
@@ -173,6 +179,9 @@ int worker() {
             } else
                 cache.erase(pos);
         } else if (cmd == "first") {
+#ifdef KOTOWARI_TRACE
+            state.first(forwarded, variant);
+#endif
             sampler.sample(0, reply);
         } else if (cmd == "next") {
             int anchor, pos, limit;
@@ -240,6 +249,10 @@ int worker() {
             }
         } else
             REQ(false);
+#ifdef KOTOWARI_TRACE
+        if (cmd == "begin" || cmd == "restore")
+            state.restored = forwarded;
+#endif
         if (cmd != "first" && cmd != "next")
             sampler.sampled_rows = 0;
         cout << "ok" << reply.str() << endl;
