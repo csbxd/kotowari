@@ -98,3 +98,5 @@ merged="$out/merged"
     --replay "$out/replay.json" \
     --tree "$out/tree.json" --attention "$out/attention.json" --linear "$out/linear.json" \
     | tee "$out/coverage.json"
+# Report rankings and losses for interpretation only after all strict checks.
+"$py" -m checks.metrics --native "$ref" --merged "$merged" > "$out/metrics.json"
