@@ -87,6 +87,16 @@ softmax 使用 FP32 计算。超过寄存器路径容量时，按固定版本 AT
 
 长行计算 PV 时，先用原厂完整矩阵的描述符让 cuBLASLt 返回算法对象，再用实际 256 行查询布局校验该对象。保留原始的 16 个头、完整键数和 BF16 输入输出。点积用 FP32 累加，禁止将 K 拆分做并行归约。只有形状描述采用整张矩阵的规模，不分配整张分数。Lt 工作区上限为 1 MiB，位于两个权重缓冲区之后。各长度在固定的两张目标显卡及指定 cuBLASLt 版本下使用，分派和空间上限见[视觉证明](formal-vision.md)。
 
+已有未分头的原厂轨迹时，可单独验证所有 13 个全局层。下面的命令还会检查 3,328 种长矩阵布局是否都能用原厂形状选出的算法，并检查临时区两侧的边界和权重区没有被覆盖。
+
+```bash
+CUDA_VISIBLE_DEVICES=1 refenv/bin/python -m checks.vision_attention \
+    validation/max-hf/max --anchors checks/vision_attention_anchors.json \
+    > validation/attention-max.json
+```
+
+额外的 126 组前缀需要与所记录的最大网格图片一致。对其他图片的直接采集目录，省略 `--anchors`。适配器编译真实 `vision::attend`，不加载文本模型。该项要求所有直接位型相同。缺层、非有限值和原厂来源不符会导致失败。
+
 ## 首个分歧和重放
 
 如果首次比较返回 1，先查 `first_divergence`。网格或窗口不符时应先核对预处理和排列。若网格与窗口相同且两套完整轨迹齐全，则可对每个边界用相同操作数重算。

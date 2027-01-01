@@ -11,6 +11,42 @@ from PIL import Image, ImageDraw, ImageFont
 from .native_vision import process_image
 
 
+def large_screenshot(path):
+    """An unaligned 110 x 90 patch grid with a real OCR target."""
+    bg, fg, muted = "#101826", "#f3f7ff", "#7e96b7"
+    keyword, numeric, accent = "#ff91d0", "#ffd27a", "#61edcf"
+    im = Image.new("RGB", (1540, 1260), bg)
+    draw = ImageDraw.Draw(im)
+    header, numbers, code = [ImageFont.truetype("DejaVuSansMono-Bold.ttf", n) for n in (44, 46, 82)]
+    draw.rectangle((0, 0, 1539, 131), fill="#1c2b43")
+    draw.rectangle((0, 127, 490, 131), fill=accent)
+    draw.text((66, 62), "shipping.py", anchor="lm", font=header, fill=fg)
+    draw.line((141, 174, 141, 1202), width=2, fill="#2c415b")
+    lines = [
+        [("def ", keyword), ("parcel_code", accent), ("():", fg)],
+        [("    total = (", fg)],
+        [("        24 * 16", numeric)],
+        [("        + 12 * 9", numeric)],
+        [("        + 35", numeric)],
+        [("    )", fg)],
+        [("    assert ", keyword), ("total == ", fg), ("527", numeric)],
+        [("    return ", keyword), ("6813", "#fff5ac")],
+    ]
+    for i, parts in enumerate(lines, 1):
+        y = 227 + (i - 1) * 129
+        if i == len(lines):
+            draw.rectangle((143, y - 59, 1490, y + 59), fill="#19374a")
+            draw.rectangle((143, y - 59, 150, y + 59), fill=accent)
+        draw.text((91, y), str(i), anchor="rm", font=numbers, fill=muted)
+        x = 198
+        for text, color in parts:
+            draw.text((x, y), text, anchor="lm", font=code, fill=color)
+            x += draw.textlength(text, font=code)
+        if x >= im.width - 50:
+            raise ValueError("clipped text")
+    im.save(path)
+
+
 def make():
     folder = Path("tests")
     folder.mkdir(exist_ok=True)
@@ -34,6 +70,7 @@ def make():
     )
     im.save(folder / "label.webp", lossless=True)
     Image.new("RGB", (1792, 1792), "#ac3716").save(folder / "max.png")
+    large_screenshot(folder / "code9900.png")
     binary = Path("target/release/kotowari")
     request = json.dumps(visual()).encode()
     prompt = json.loads(subprocess.check_output([binary, "render", "--date", "2026-12-31"], input=request))["ids"]
@@ -47,6 +84,7 @@ def visual(name="code.png", model="coder393", question=None):
     question = (
         question
         or {
+            "code9900.png": "Read the return value of parcel_code. Reply with the integer only.",
             "code.png": "What integer does this function return? Reply only with the integer.",
             "circle.jpg": "What color and shape is shown? Reply with two words.",
             "label.webp": "Transcribe the code exactly. Reply with the code only.",
