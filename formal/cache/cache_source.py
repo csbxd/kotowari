@@ -57,6 +57,9 @@ slot_prefill = fragment(slot, 'let cache = params["cache_prompt"]', "Ok(Timing {
 PACKED_GROUPS = numbers(slot, r"let mut packed = \[0usize; (\d+)\];")
 PACKED_BEFORE_SKIP = slot_prefill.index("Prefix::new(prompt,") < slot_prefill.index(".skip_while(")
 MEDIA_KIND = "video: bool," in fragment(slot, "struct ImageKey {", "\n}")
+LAYOUT_FIELDS = re.findall(r"self\.(\w+) == other\.\1", fragment(slot, "fn same_layout(", "\n    }"))
+PATCH_SIZE, PATCH_ELEMENT_BYTES = numbers(slot, r"const PATCH_BYTES: usize = (\d+) \* (\d+);")
+ORIGINAL_INDEX = slot_prefill.index(".enumerate()") < slot_prefill.index(".skip_while(")
 HOST_BITS, HOST_DIM = numbers(
     slot, r"const FULL_ROWS: usize = 4 \* \(\(1 << (\d+)\) / \(4 \* (\d+) \* size_of::<f32>\(\)\) \+ 1\);"
 )
@@ -107,16 +110,35 @@ def prefill_events():
     return stops, tuple(
         region.index(label)
         for label in (
+            ".compare_stills(",
+            "prefix.shared(old)",
+            ".rfind(",
             'format!("drop {at}")',
             "self.checkpoints.remove(i)",
             "self.prefix.insert(prefix)",
             "self.worker.begin(",
             'format!("restore {cached}")',
+            ".skip_while(",
+            "staged.take_if(",
+            "self.worker.vision(",
             ".forward(pos,",
             'format!("save {end}")',
             "self.checkpoints.push(end)",
         )
     )
+
+
+def check_probe_scope(source):
+    # Only the local comparison may pass Some(position). Recheck the
+    # strict entry point before selecting the worker's restore position.
+    prefill = fragment(source, 'let cache = params["cache_prompt"]', "Ok(Timing {")
+    calls = re.findall(r"\.shared_bound\((.*)\)", source.split("struct Worker {")[0])
+    if calls != ["other, None", "old, Some(im.start)"] or ".shared_bound(" in prefill:
+        raise ValueError("probe used outside the still comparison")
+    if not (
+        prefill.index(".compare_stills(") < prefill.index("prefix.shared(old)") < prefill.index(".rfind(")
+    ):
+        raise ValueError("restore did not use a fresh strict prefix comparison")
 
 
 def worker_kv():
@@ -144,11 +166,21 @@ def verify_sources():
         print("source guard rejected shifted ring offset")
     else:
         raise RuntimeError("undetected ring offset mutation")
+    check_probe_scope(slot)
+    try:
+        check_probe_scope(slot.replace("prefix.shared(old)", "prefix.shared_bound(old, Some(0))"))
+    except ValueError:
+        print("source guard rejected probe-based restore")
+    else:
+        raise RuntimeError("undetected probe-based restore")
     media = (ROOT / "src/media.rs").read_text()
     video = (ROOT / "src/media/video.rs").read_text()
     reviewed(
         "media cache identity",
-        "564793cc5cb02ff6ae78d8c16e9a42d332e11b9af7a3bec3c1c68a05b0ff54ba",
+        "18ac25fa801440c427c766b3ad05495b4cc4cb20fbe98a2bc4fac21f7e321020",
+        fragment(slot, "const PATCH_BYTES:", "\n"),
+        fragment(media, "const PATCH:", "\n"),
+        fragment(media, "let lut: [[u8; 2]; 256]", "        Ok(out)"),
         fragment(media, "Ok(ImageInput {", "\n    })"),
         fragment(media, "pub fn count(&self)", "\n    }"),
         fragment(video, "let second = pair.get(1)", "\n"),
@@ -156,7 +188,7 @@ def verify_sources():
     )
     reviewed(
         "cold tiles, prefix identity and branch selection",
-        "face5dee6782e4f263bdfda8acf435bb75fdd165fb8c84dc9ba73e5219938aa7",
+        "299a3ca7c9355d9873a242efcadd0c2c9ad4a3345ea60603bc0c7678f10a4c3e",
         fragment(slot, "fn new(ids:", "struct Worker"),
         fragment(slot, "async fn vision(", "\n    }"),
         slot_prefill,

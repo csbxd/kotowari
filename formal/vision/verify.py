@@ -16,6 +16,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import packing
+import payload
 import upstream
 import video
 import z3 as z
@@ -141,7 +142,10 @@ def host(tmp, source, cases, interpolation, error=None):
         ],
         check=True,
     )
-    run = subprocess.run([str(binary)], input=cases, text=True, capture_output=True, check=False)
+    command = [str(binary)]
+    if error is None and (tmp / "payload.bin").exists():
+        command.append(str(tmp / "payload.bin"))
+    run = subprocess.run(command, input=cases, text=True, capture_output=True, check=False)
     check((run.returncode, run.stderr.strip()), (1, error) if error else (0, ""), "layout")
     if not error:
         print(run.stdout.strip())
@@ -364,7 +368,11 @@ def main():
         action="store_true",
         help="exercise temporary faulty source variants",
     )
-    cli.add_argument("--rust", action="store_true", help="compile the frame sampler and renderer with rustc")
+    cli.add_argument(
+        "--rust",
+        action="store_true",
+        help="compile and check the frame sampler, renderer, staged payloads and vision RPC",
+    )
     args = cli.parse_args()
     check(version("z3-solver"), "4.15.4.0", "solver")
     media, vision, ops = [
@@ -373,6 +381,8 @@ def main():
     reviewed(media, vision, ops)
     slot, worker, transfer = packing.bind(ROOT)
     packing.shapes(vision, slot, integer, prove)
+    payload.wire_length(slot, vision, integer, prove)
+    payload.staging(slot, integer, prove)
     shift = int(match(worker, r"row\[j\] = uint32_t\(x\[at \+ j\]\) << (\d+);"))
     bits = z.BitVec("feature_bits", 16)
     bf = z.fpBVToFP(bits, ieee.B)
@@ -404,8 +414,29 @@ def main():
         tmp = Path(folder)
         if args.rust:
             video.sampler(trees, ROOT, tmp, frames)
+            payload.rust(tmp, slot, media)
         host(tmp, vision, cases, interpolation)
         if args.mutations:
+            payload.staging(change(slot, "*j == i)", "*j != i)"), integer, prove, "wrong staged index")
+            renumbered = change(
+                slot,
+                ".enumerate()\n            .skip_while(|(_, im)| im.start + im.count() <= cached)",
+                ".skip_while(|im| im.start + im.count() <= cached)\n            .enumerate()",
+            )
+            payload.staging(renumbered, integer, prove, "renumbered after skip")
+            short = change(
+                vision,
+                "r.h2d(z, patches.data(), patches.size() * 2)",
+                "r.h2d(z, patches.data(), patches.size())",
+            )
+            payload.wire_length(slot, short, integer, prove, "H2D count in words")
+            payload.wire_length(
+                slot,
+                change(vision, "patches(n * 1176)", "patches(rows * 1176)"),
+                integer,
+                prove,
+                "padded wire input",
+            )
             bad_width = change(vision, "result.size() * sizeof(B)", "result.size() * sizeof(float)")
             try:
                 reviewed(media, bad_width, ops)
@@ -443,8 +474,8 @@ def main():
             video.modalities(
                 change(
                     slot,
-                    "prefix.packed[usize::from(im.video.is_some())]",
-                    "prefix.packed[usize::from(!im.video.is_some())]",
+                    "prefix.packed[usize::from(key.video)]",
+                    "prefix.packed[usize::from(!key.video)]",
                 ),
                 prove,
                 True,

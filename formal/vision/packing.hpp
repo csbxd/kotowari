@@ -101,6 +101,45 @@ static void packed_grid(int patches, int total) {
 #include "result.inc"
     require(normalized == 1 && result == n / 4 * H, "returned feature count");
 }
+// Replay the Rust command stream. Keep the actual vector allocation,
+// istream::read and H2D call; observe the copy at the device boundary.
+static void binary_payloads(const char *path) {
+    ifstream cin(path, ios::binary);
+    int messages = 0;
+    size_t bytes = 0;
+    string cmd;
+    while (cin >> cmd) {
+        REQ(cmd == "vision");
+#include "parse.inc"
+        REQ(h > 0 && w > 0 && int64_t(h) * w <= MAXN);
+        int n = h * w, z = 123;
+        struct {
+            int destination = -1;
+            const B *source = nullptr;
+            size_t count = 0;
+            void h2d(int dst, const B *data, size_t length) {
+                destination = dst;
+                source = data;
+                count = length;
+            }
+        } r;
+#include "payload.inc"
+        require(r.destination == z && r.source == patches.data() && r.count == 2352u * n &&
+                    patches.size() == n * 1176u,
+                "binary BF16 transfer");
+        bool video = patches[0] != patches[588];
+        for (size_t j = 0; j < patches.size(); ++j) {
+            int x = int(j / 1176 % w * 14 + j % 14);
+            bool second = video && (j / 588) % 2;
+            require(patches[j] == ((x % 19 == offset) != second ? 0x3f80 : 0xbf80), "binary BF16 word");
+        }
+        ++messages;
+        bytes += r.count;
+        require(cin.peek() == 'v' || cin.eof(), "media message boundary");
+    }
+    require(messages == 274 && bytes == 48168960, "binary coverage");
+    cout << "MATCH " << messages << " Rust/C++ payloads, " << bytes << " H2D bytes including maxima\n";
+}
 #undef CHECK
 #undef REQ
 #undef VTRACE

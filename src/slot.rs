@@ -2,6 +2,7 @@
 use crate::{CAP, ImageInput, Prompt, Timing, Token, VOCAB};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fmt::Write,
     path::Path,
@@ -129,7 +130,6 @@ impl Plan {
     }
 }
 
-#[derive(PartialEq)]
 struct ImageKey {
     start: usize,
     h: usize,
@@ -137,10 +137,28 @@ struct ImageKey {
     video: bool,
     linear_rows: usize,
     digest: [u8; 32],
+    patch_digest: Option<[u8; 32]>,
 }
 
-// Keep expanded token IDs and the digest of each encoded image. Original
-// images and decoded pixels are released as soon as they have been consumed.
+impl ImageKey {
+    fn same_layout(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.h == other.h
+            && self.w == other.w
+            && self.video == other.video
+            && self.linear_rows == other.linear_rows
+    }
+
+    fn matches(&self, other: &Self, probe: Option<usize>) -> bool {
+        self.same_layout(other)
+            && (self.digest == other.digest
+                || (!self.video
+                    && (probe == Some(self.start)
+                        || self.patch_digest.is_some() && self.patch_digest == other.patch_digest)))
+    }
+}
+
+// Keep expanded token IDs and digests only. Never retain media in the slot.
 struct Prefix {
     ids: Vec<u32>,
     images: Vec<ImageKey>,
@@ -193,6 +211,7 @@ impl Prefix {
                 video,
                 linear_rows: im.h * im.w,
                 digest: im.digest,
+                patch_digest: None,
             });
         }
         // Mirror vision::linear_rows. A second small image can change the first
@@ -219,6 +238,12 @@ impl Prefix {
     }
 
     fn shared(&self, other: &Self) -> usize {
+        self.shared_bound(other, None)
+    }
+
+    // A probe ignores one still's content only to decide if decoding can
+    // help. Only shared() above may authorize a restore.
+    fn shared_bound(&self, other: &Self, probe: Option<usize>) -> usize {
         if self.variant.0 != other.variant.0
             || self.variant.1.to_bits() != other.variant.1.to_bits()
             || self.cache_key != other.cache_key
@@ -230,7 +255,7 @@ impl Prefix {
             .images
             .iter()
             .zip(&other.images)
-            .take_while(|(a, b)| a == b)
+            .take_while(|(a, b)| a.matches(b, probe))
             .count();
         for image in [self.images.get(same), other.images.get(same)]
             .into_iter()
@@ -253,6 +278,64 @@ impl Prefix {
             .last()
             .map_or(0, |(&at, _)| at)
     }
+
+    async fn compare_stills(
+        &mut self,
+        old: &Self,
+        images: &[ImageInput],
+        checkpoints: &[usize],
+        cancelled: Cancelled<'_>,
+    ) -> Result<Option<(usize, Vec<u8>)>> {
+        for (i, (im, prior)) in images.iter().zip(&old.images).enumerate() {
+            if !self.images[i].same_layout(prior) {
+                break;
+            }
+            if im.digest == prior.digest {
+                self.images[i].patch_digest = prior.patch_digest;
+                continue;
+            }
+            if prior.video || prior.patch_digest.is_none() {
+                break;
+            }
+            // Require a checkpoint covering this entire image before the
+            // next unresolved difference. A later miss then cannot force us
+            // to decode an already matched image twice.
+            let limit = self.shared_bound(old, Some(im.start));
+            if !checkpoints
+                .iter()
+                .any(|&p| im.start + im.count() <= p && p <= limit)
+            {
+                break;
+            }
+            let (data, digest) = patches(im.clone(), true, cancelled).await?;
+            self.images[i].patch_digest = digest;
+            if digest != prior.patch_digest {
+                // Send this exact payload on the ordinary miss path.
+                return Ok(Some((i, data)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+async fn patches(
+    im: ImageInput,
+    cache: bool,
+    cancelled: Cancelled<'_>,
+) -> Result<(Vec<u8>, Option<[u8; 32]>)> {
+    check(cancelled)?;
+    let result = tokio::task::spawn_blocking(move || -> Result<_> {
+        let data = im.patches().map_err(|_| ImageDecodeError)?;
+        ensure!(
+            data.len() == im.h * im.w * PATCH_BYTES,
+            "invalid image payload length"
+        );
+        let digest = (cache && im.video.is_none()).then(|| Sha256::digest(&data).into());
+        Ok((data, digest))
+    })
+    .await??;
+    check(cancelled)?;
+    Ok(result)
 }
 
 struct Worker {
@@ -380,27 +463,14 @@ impl Worker {
         .await
     }
 
-    async fn vision(
-        &mut self,
-        im: ImageInput,
-        packed: usize,
-        cancelled: Cancelled<'_>,
-    ) -> Result<()> {
+    async fn vision(&mut self, im: &ImageKey, packed: usize, data: &[u8]) -> Result<()> {
         let (start, h, w) = (im.start, im.h, im.w);
-        let data = tokio::task::spawn_blocking(move || im.patches())
-            .await?
-            .map_err(|_| ImageDecodeError)?;
-        ensure!(
-            data.len() == h * w * PATCH_BYTES,
-            "invalid image payload length"
-        );
-        check(cancelled)?;
         let cmd = if packed == h * w {
             format!("vision {start} {h} {w}")
         } else {
             format!("vision {start} {h} {w} {packed}")
         };
-        self.ack(&cmd, &data).await
+        self.ack(&cmd, data).await
     }
 
     async fn sample(
@@ -592,13 +662,18 @@ impl Slot {
         self.pending = None;
         check(cancelled)?;
         let cache = params["cache_prompt"].as_bool().unwrap_or(true);
-        let (prefix, images) = Prefix::new(prompt, params.get("messages").is_some(), self.chunk)?;
+        let (mut prefix, images) =
+            Prefix::new(prompt, params.get("messages").is_some(), self.chunk)?;
         let n = prefix.ids.len();
-        let shared = self
-            .prefix
-            .as_ref()
-            .filter(|_| cache)
-            .map_or(0, |old| prefix.shared(old));
+        let mut staged = None;
+        let shared = if let Some(old) = self.prefix.as_ref().filter(|_| cache) {
+            staged = prefix
+                .compare_stills(old, &images, &self.checkpoints, cancelled)
+                .await?;
+            prefix.shared(old)
+        } else {
+            0
+        };
         let cached = self
             .checkpoints
             .iter()
@@ -625,7 +700,7 @@ impl Slot {
             self.prefix.insert(prefix)
         } else {
             self.prefix = None;
-            &prefix
+            &mut prefix
         };
         check(cancelled)?;
         // A full hit must still clear media and reset the RNG and penalties.
@@ -637,16 +712,25 @@ impl Slot {
         let mut pos = cached;
         let mut images = images
             .into_iter()
-            .skip_while(|im| im.start + im.count() <= cached)
+            .enumerate()
+            .skip_while(|(_, im)| im.start + im.count() <= cached)
             .peekable();
         for &end in prefix.plan.ends.iter().filter(|&&x| x > cached) {
             // Submit just in time, retaining the original start when the
             // checkpoint lands inside a still-needed image.
-            while images.peek().is_some_and(|im| im.start < end) {
+            while images.peek().is_some_and(|(_, im)| im.start < end) {
                 check(cancelled)?;
-                let im = images.next().unwrap();
-                let packed = prefix.packed[usize::from(im.video.is_some())];
-                self.worker.vision(im, packed, cancelled).await?;
+                let (i, im) = images.next().unwrap();
+                let key = &mut prefix.images[i];
+                let data = if let Some((_, data)) = staged.take_if(|(j, _)| *j == i) {
+                    data
+                } else {
+                    let (data, digest) = patches(im, cache, cancelled).await?;
+                    key.patch_digest = digest;
+                    data
+                };
+                let packed = prefix.packed[usize::from(key.video)];
+                self.worker.vision(key, packed, &data).await?;
             }
             check(cancelled)?;
             let save = saves.contains(&end);
@@ -1069,6 +1153,114 @@ mod tests {
         let err = slot.prefill(p, &json!({}), &|| false).await.unwrap_err();
         assert!(err.is::<ImageDecodeError>() && slot.is_alive());
         slot.close().await
+    }
+
+    #[tokio::test]
+    async fn reencoded_stills_compare_the_complete_worker_payload() -> Result<()> {
+        use image::{
+            ExtendedColorType, ImageEncoder,
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+        };
+        let request = |compression, last| -> Result<Prompt> {
+            let mut p = prompt(1536);
+            for (start, color) in [(480, 31), (950, last)] {
+                let mut png = Vec::new();
+                let mut rgb = vec![17; 336 * 168 * 3];
+                *rgb.last_mut().unwrap() = color;
+                PngEncoder::new_with_quality(&mut png, compression, FilterType::NoFilter)
+                    .write_image(&rgb, 336, 168, ExtendedColorType::Rgb8)?;
+                let mut im = crate::media::image_bytes(png)?;
+                im.start = start;
+                p.ids[start..start + im.count()].fill(200092);
+                p.images.push(im);
+            }
+            Ok(p)
+        };
+        let a = request(CompressionType::Best, 47)?;
+        let b = request(CompressionType::Uncompressed, 47)?;
+        assert_ne!(a.images[0].digest, b.images[0].digest);
+        let dir = tempfile::tempdir()?;
+        let exe = mock_worker(dir.path(), &[])?;
+        let mut slot = Slot::start(&exe, 8192, 8, 1.).await?;
+        let params = json!({});
+        let trace = || fs::read_to_string(dir.path().join("commands")).unwrap();
+        slot.prefill(a.clone(), &params, &|| false).await?;
+        for p in [b.clone(), b.clone(), a.clone()] {
+            assert_eq!(slot.prefill(p, &params, &|| false).await?.cache_n, 1536);
+        }
+        assert_eq!(trace().matches("vision 480 ").count(), 1);
+        assert_eq!(trace().matches("vision 950 ").count(), 1);
+
+        // A failed probe has not touched the previous branch or the pipe.
+        let mut bad = b.clone();
+        bad.images[1].data = Default::default();
+        let before = trace();
+        let err = slot.prefill(bad, &params, &|| false).await.unwrap_err();
+        assert!(err.is::<ImageDecodeError>());
+        assert_eq!(before, trace());
+        assert_eq!(slot.prefill(a, &params, &|| false).await?.cache_n, 1536);
+
+        // A single changed blue byte in the final pixel must miss.
+        let changed = request(CompressionType::Uncompressed, 48)?;
+        assert_eq!(
+            slot.prefill(changed, &params, &|| false).await?.cache_n,
+            552
+        );
+        assert_eq!(trace().matches("vision 480 ").count(), 1);
+        assert_eq!(trace().matches("vision 950 ").count(), 2);
+        let restored = request(CompressionType::Best, 48)?;
+        assert_eq!(
+            slot.prefill(restored, &params, &|| false).await?.cache_n,
+            1536
+        );
+        slot.close().await
+    }
+
+    #[tokio::test]
+    async fn still_probe_requires_a_compatible_covering_checkpoint() -> Result<()> {
+        let mut p = prompt(1536);
+        p.images.push(ImageInput {
+            data: Default::default(),
+            digest: [1; 32],
+            video: None,
+            start: 480,
+            h: 12,
+            w: 24,
+        });
+        let mut old = prefix(p.clone());
+        old.images[0].patch_digest = Some([7; 32]);
+        // Cancellation is sampled just before decoding. No ineligible
+        // comparison should ever attempt to decode this empty payload.
+        let mut exact = prefix(p.clone());
+        exact
+            .compare_stills(&old, &p.images, &[552], &|| true)
+            .await?;
+        assert_eq!(exact.images[0].patch_digest, Some([7; 32]));
+        p.images[0].digest = [2; 32];
+        for i in 0..7 {
+            let mut next = prefix(p.clone());
+            let mut end = 552;
+            match i {
+                0 => end = 512,
+                1 => next.cache_key = "different".into(),
+                2 => next.variant = (1, 0.),
+                3 => next.ids[470] += 1,
+                4 => next.plan.ends[1] -= 1,
+                5 => next.images[0].linear_rows += 4,
+                _ => next.images[0].start += 1,
+            }
+            next.compare_stills(&old, &p.images, &[end], &|| true)
+                .await?;
+            assert!(next.images[0].patch_digest.is_none());
+        }
+        let mut next = prefix(p.clone());
+        let err = next
+            .compare_stills(&old, &p.images, &[552], &|| true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "request cancelled");
+        assert_eq!(next.shared(&old), 256);
+        Ok(())
     }
 
     fn prompt(n: usize) -> Prompt {

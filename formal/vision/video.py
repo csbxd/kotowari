@@ -60,7 +60,7 @@ def modalities(slot, prove, mutant=False):
             new_a + new_b == 4 * (a + b + size),
             z.If(is_video, new_a == 4 * a, new_b == 4 * b),
             z.If(selector(key, "key.video"), videos, images) == target,
-            z.If(selector(send, "im.video.is_some()"), videos, images) == target,
+            z.If(selector(send, "key.video"), videos, images) == target,
             target >= 4 * size,
             images + videos <= 4 * CAP,
         ),

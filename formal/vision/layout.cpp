@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <iostream>
+#include <fstream>
 #include <stdexcept>
 #include <sstream>
 #include <vector>
@@ -170,10 +171,12 @@ static void rms_terms() {
     }
 }
 
-int main() {
+int main(int argc, char **argv) {
     static_assert(D == 1536 && HD == 96 && D == 16 * HD && MAXN == 16384);
     int h, w, side, sy, iy, sx, ix, grids = 0, positions = 0;
     try {
+        if (argc == 2)
+            binary_payloads(argv[1]);
         packed_cases();
         rms_terms();
         interpolation();

@@ -274,9 +274,22 @@ impl Suite {
     }
 
     async fn vision(&mut self, renderer: &Renderer) -> Result<()> {
+        use image::{
+            ExtendedColorType, ImageEncoder,
+            codecs::png::{CompressionType, FilterType, PngEncoder},
+        };
         let (png, png_origin) = fixture("tests/code.png", ImageFormat::Png)?;
         let (jpeg, jpeg_origin) = fixture("tests/circle.jpg", ImageFormat::Jpeg)?;
         let mut inverted = image::load_from_memory_with_format(&png, ImageFormat::Png)?.into_rgb8();
+        let mut repacked = Vec::new();
+        PngEncoder::new_with_quality(&mut repacked, CompressionType::Best, FilterType::NoFilter)
+            .write_image(
+                inverted.as_raw(),
+                inverted.width(),
+                inverted.height(),
+                ExtendedColorType::Rgb8,
+            )?;
+        ensure!(png != repacked, "re-encoding did not change the fixture");
         image::imageops::invert(&mut inverted);
         let alternate = encode(inverted, ImageFormat::Png)?;
         let request = |mime: &str, data: &[u8], question: &str| {
@@ -309,6 +322,15 @@ impl Suite {
         let repeat = self.measure("png_repeat", &a, true, true).await?;
         ensure!(repeat.cached == a.prompt.ids.len(), "image full hit missed");
         original.matches(&repeat, "identical PNG")?;
+        let reencoded = request("png", &repacked, question)?;
+        let hit = self
+            .measure("png_reencoded", &reencoded, true, true)
+            .await?;
+        ensure!(
+            hit.cached == a.prompt.ids.len(),
+            "equal BF16 patches should fully hit"
+        );
+        original.matches(&hit, "re-encoded still")?;
         let swap = self.measure("png_swap", &b, true, true).await?;
         ensure!(
             swap.cached <= im.start && swap.scores != original.scores,

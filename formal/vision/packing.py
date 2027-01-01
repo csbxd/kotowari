@@ -24,18 +24,23 @@ def bind(root):
     ]
     source = [
         span(slot, "const PATCH_BYTES:", "\n"),
+        span(slot, "struct ImageKey {", "// Keep expanded token IDs"),
         span(slot, "        let mut end = 0;\n        let mut keys", "    fn shared(&self"),
+        span(slot, "    async fn compare_stills(", "struct Worker {"),
+        span(slot, "    async fn ack(", "    async fn begin("),
         span(slot, "self.input.write_all(format!", "            self.output.read_exact"),
         span(slot, "    async fn vision(", "    async fn sample("),
+        span(slot, "        let mut staged = None;", "        let cached = self"),
         span(slot, "        let mut images = images\n", "            if save {"),
         span(worker, '        } else if (cmd == "vision")', '        } else if (cmd == "forward")'),
         span(worker, '        } else if (cmd == "features")', '        } else if (cmd == "memory")'),
+        span(engine, "    void h2d(", "    void d2d("),
         span(engine, "struct Media {", "struct Layer {"),
         span(engine, "        for (auto &m : media) {", '        TRACE_PREFILL(write(r.s, r.id, -1, "embed"'),
     ]
     check(
         sha256("\n".join(source).encode()).hexdigest(),
-        "fc0689ba72a5fafaa2e0d2bf0b78a061433f19b7e6255f38e68dcfb6c7880d51",
+        "5a38047e051b1eeb8819f8e6d3d88aa864b8622bdc2cac769bc456fd8522c33d",
         "review packed vision protocol",
     )
     return slot, worker, source[-1]
@@ -79,6 +84,7 @@ def snippets(vision, slot, worker):
             "angles<<<n, 48, 0, stream>>>(trig, index, w)", "angles(n, 48, trig, index, w)"
         ),
         "peer": f"int k = {peer[0]}, z = {peer[1]};",
+        "payload": span(vision, "vector<B> patches(", "auto stream = r.s;"),
         "schedule": schedule,
         "result": f"int result = {result};",
     }

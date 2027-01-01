@@ -4,6 +4,7 @@
 # ///
 """Pointwise refinement of KV storage and masks to an unbounded logical cache."""
 
+import stills
 import z3 as z
 from cache_source import (
     CAP,
@@ -76,6 +77,7 @@ def check(label, premises, goal, *, mutant=False):
         )
         coords += z.BitVecs("shared_base vector_row vector_col", 32)
         coords += z.Ints("part grid_y column begin end tile_begin tile")
+        coords += z.Ints("start image_rows at cover old_data new_data skip_items index staged")
         witness = ", ".join(f"{a}={model[a]}" for a in coords if model[a] is not None)
         print(f"counterexample: {label} ({witness})")
     else:
@@ -268,7 +270,22 @@ def prefix():
     # Model one old point and one new tile. An explicit cancellation check
     # cannot separate a completed worker change from its host list update.
     stops, events = prefill_events()
-    drop, remove, publish, begin, restore, forward, save, push = events
+    (
+        compare,
+        strict,
+        choose,
+        drop,
+        remove,
+        publish,
+        begin,
+        restore,
+        skip,
+        take,
+        vision,
+        forward,
+        save,
+        push,
+    ) = events
     phase = z.Int("completed_through")
     requested = z.Bool("new_checkpoint")
     dropped = z.And(z.Not(safe), phase >= drop)
@@ -283,14 +300,28 @@ def prefix():
         "prefill drop, restore, forward and publish order",
         [*branch, phase >= 0],
         z.And(
+            z.Implies(phase >= strict, phase >= compare),
+            z.Implies(phase >= choose, phase >= strict),
+            z.Implies(phase >= drop, phase >= choose),
+            z.Implies(phase >= publish, phase >= choose),
             z.Implies(removed, dropped),
             z.Implies(z.And(phase >= publish, z.Not(removed)), at <= p),
             z.Implies(phase >= begin, phase >= publish),
             z.Implies(phase >= restore, phase >= begin),
-            z.Implies(phase >= forward, phase >= restore),
+            z.Implies(phase >= skip, phase >= restore),
+            z.Implies(phase >= take, phase >= skip),
+            z.Implies(phase >= vision, phase >= take),
+            z.Implies(phase >= forward, phase >= vision),
             z.Implies(phase >= save, phase >= forward),
             z.Implies(posted, phase >= save),
         ),
+    )
+    # An error or cancellation in compare_stills returns before the
+    # strict recheck. Only the uncommitted local prefix has changed.
+    check(
+        "probe abort precedes branch changes and worker commands",
+        [*branch, compare <= phase, phase < strict],
+        z.And(z.Not(dropped), phase < publish, phase < begin, phase < restore, phase < forward),
     )
     # A restored checkpoint may fall inside an image. Never skip or erase
     # an image if any row intersects the current step.
@@ -1329,6 +1360,7 @@ def main():
     global_step()
     prefix()
     media_prefix()
+    stills.verify(check)
     checkpoint()
     draft_taps()
     prepared_rows()
