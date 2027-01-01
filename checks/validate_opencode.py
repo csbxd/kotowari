@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -45,7 +44,13 @@ def run(model, image=False):
         if kind == "text":
             answer += event.get("part", {}).get("text", "")
     expected = "7429" if image else "42"
-    ok = bool(re.search(r"(?<!\d)" + expected + r"(?!\d)", answer))
+    ok = (
+        proc.returncode == 0
+        and answer.strip() == expected
+        and "error" not in types
+        and "tool_use" not in types
+        and types.count("step_start") == types.count("step_finish") == 1
+    )
     print(
         json.dumps(
             {
@@ -54,12 +59,14 @@ def run(model, image=False):
                 "returncode": proc.returncode,
                 "events": types,
                 "expected": expected,
+                "match": "exact_after_strip",
                 "correct": ok,
             }
         ),
         flush=True,
     )
-    assert proc.returncode == 0 and ok
+    if not ok:
+        raise SystemExit("OpenCode response did not match the single-step fixture")
 
 
 if __name__ == "__main__":
