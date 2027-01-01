@@ -18,12 +18,14 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import torch
 from safetensors import safe_open
 
 from checks import compare_traces as traces
+from checks import linear_schedule
 from checks.compare_traces import require, sha
 from checks.paths import MODEL
 
@@ -168,6 +170,7 @@ class Gemm:
             "Rebuild check_linear with BF16 output and workspace support",
         )
         self.libraries = blas_libraries(self.lib, dynamic)
+        self.calibrated = None
         self.handle, version = ct.c_void_p(), ct.c_int()
         stream = ct.c_void_p(torch.cuda.current_stream().cuda_stream)
         rc = self.lib.check_open(ct.byref(self.handle), stream, ct.byref(version))
@@ -189,6 +192,30 @@ class Gemm:
     def close(self):
         require(self.lib.check_close(self.eager) == 0, "Native cuBLAS cleanup failed")
         require(self.lib.check_close(self.handle) == 0, "cuBLAS cleanup failed")
+
+    def wmma(self, x, w):
+        require(hasattr(self.lib, "check_wmma_fp32"), "Rebuild check_linear with WMMA support")
+        t, k = x.shape
+        n = len(w)
+        require(
+            x.dtype == w.dtype == BF and w.shape == (n, k) and n % 16 == k % 16 == 0,
+            "Bad WMMA operands",
+        )
+        require(
+            x.is_cuda and x.device == w.device and x.is_contiguous() and w.is_contiguous(),
+            "Bad WMMA layout",
+        )
+        # Only pad independent output rows. Never pad or split the reduction axis.
+        padded = torch.nn.functional.pad(x, (0, 0, 0, -t % 16))
+        tensor_equal(padded[:t], x, "WMMA rows")
+        out = torch.empty((len(padded), n), dtype=torch.float32, device=x.device)
+        pointers = [v.data_ptr() for v in (padded, w, out)]
+        require(all(p % 32 == 0 for p in pointers), "Unaligned WMMA buffer")
+        rc = self.lib.check_wmma_fp32(
+            self.handle, *(ct.c_void_p(p) for p in pointers), len(padded), n, k
+        )
+        require(rc == 0, f"WMMA failed with status {rc} for {(t, n, k)}")
+        return out[:t]
 
     def __call__(self, x, w, *, parts=1, tile=0, tree=False, bf16_out=False):
         t, k = x.shape
@@ -234,13 +261,21 @@ FP32_TILES = {
     (275, Q * D, H): (64, Q * D),
     (275, H, FF): (128, 5120),
 }
+# Selected on independent synthetic operands before the full trace replay.
+WMMA_SHAPES = {(193, H, Q * D), (193, H, FF)}
 
 
-def fp32_control(api, x, w, original):
+def fp32_control(api, x, w, original, method=None):
     t, n = len(x), len(w)
-    tile = FP32_TILES.get((t, n, x.shape[1]))
-    if tile is None:
-        return original, None
+    shape = (t, n, x.shape[1])
+    if method is None:
+        method = "wmma_k16" if shape in WMMA_SHAPES else "tiled" if shape in FP32_TILES else "full"
+    if method == "full":
+        return original, None, method
+    if method == "wmma_k16":
+        return api.wmma(x, w), None, method
+    require(method == "tiled" and shape[1:] in linear_schedule.TILES, "Invalid output tile")
+    tile = linear_schedule.TILES[shape[1:]]
     rows, channels = tile
     # Only pad independent output rows and channels. The original K factor
     # pairs and their addresses inside each logical row are unchanged.
@@ -248,7 +283,43 @@ def fp32_control(api, x, w, original):
     tw = torch.nn.functional.pad(w, (0, 0, 0, -n % channels))
     tensor_equal(tx[:t], x, "row tiles")
     tensor_equal(tw[:n], w, "channel tiles")
-    return api(tx, tw, tile=rows, parts=len(tw) // channels)[:t, :n], tile
+    return api(tx, tw, tile=rows, parts=len(tw) // channels)[:t, :n], tile, "tiled"
+
+
+def synthetic_trial(api, device, shape, seed, methods):
+    """The only operands available to this trial are generated from its seed."""
+    t, n, k = shape
+    rng = torch.Generator(device=device).manual_seed(seed)
+    x, w = (
+        torch.randn((m, k), device=device, dtype=torch.float32, generator=rng).to(BF)
+        for m in (t, n)
+    )
+    native = torch.nn.functional.linear(x[None], w)[0]
+    direct = api(x, w, bf16_out=True)
+    tensor_equal(direct, native, "synthetic BF16")
+    require(torch.isfinite(native).all().item(), "Nonfinite synthetic output")
+    trial = dict(native=sha(cpu_bits(native)), bf16=sha(cpu_bits(direct)), attempts=[])
+    for method in methods:
+        full = api(x, w) if method == "full" else None
+        output, _, _ = fp32_control(api, x, w, full, method)
+        rounded = output.to(BF)
+        trial["attempts"].append(dict(method=method, sha256=sha(cpu_bits(rounded))))
+        if torch.equal(rounded.view(torch.int16), native.view(torch.int16)):
+            return method, trial
+    raise AssertionError(f"No exact synthetic control for {shape}, seed={seed}, methods={methods}")
+
+
+def calibrate(api, device, tokens):
+    # The head is never searched. The holdout cannot change the pilot choice.
+    first, second = linear_schedule.SEEDS
+    selected, projections = {(V, H): "full"}, []
+    for nk in linear_schedule.PROJECTIONS:
+        shape = (tokens, *nk)
+        method, pilot = synthetic_trial(api, device, shape, first, linear_schedule.candidates(nk))
+        _, holdout = synthetic_trial(api, device, shape, second, (method,))
+        selected[nk] = method
+        projections.append(dict(shape=list(shape), method=method, pilot=pilot, holdout=holdout))
+    return MappingProxyType(selected), dict(version=2, seeds=[first, second], projections=projections)
 
 
 def rank_control(api, x, w, tile, parts):
@@ -353,6 +424,7 @@ class Case:
             "logits_rows",
             "sha256_directions",
             "sha256_image",
+            "sha256_video",
         ):
             require(self.r.get(key) == self.m.get(key), f"Replay metadata mismatch: {key}")
         require(np.float32(self.m["sp"]) == np.float32(self.r["sp"]), "Replay SP mismatch")
@@ -480,16 +552,18 @@ class Case:
 
         # Change only GEMM shape / reduction schedule. Cross-check the fully
         # unsharded GEMM against actual native BF16 PyTorch linear dispatch.
+        method = None if api.calibrated is None else api.calibrated[(len(w), x.shape[1])]
         native = torch.nn.functional.linear(x[None], w)[0]
         destination = api(x, w, bf16_out=True)
         full = api(x, w)
-        control, tile = fp32_control(api, x, w, full)
+        control, tile, method = fp32_control(api, x, w, full, method)
         ref = cpu_bits(native).reshape(shape)
         require(not np.any(ref & 0x7F80 == 0x7F80), f"Nonfinite native output at {p.key}")
         bf16_bits = cpu_bits(destination).reshape(shape)
         plain_bits = cpu_bits(full.to(BF)).reshape(shape)
-        control_bits = plain_bits if tile is None else cpu_bits(control.to(BF)).reshape(shape)
+        control_bits = plain_bits if method == "full" else cpu_bits(control.to(BF)).reshape(shape)
         require(not np.any(plain_bits & 0x7F80 == 0x7F80), f"Nonfinite FP32 control at {p.key}")
+        require(not np.any(control_bits & 0x7F80 == 0x7F80), f"Nonfinite {method} at {p.key}")
         bf16_diff, fp32_diff = bf16_bits != ref, control_bits != ref
         changed = ref != candidate
         different = int(changed.sum())
@@ -509,6 +583,7 @@ class Case:
             "full_bf16_native_different": int(bf16_diff.sum()),
             "full_fp32_native_different": int(np.count_nonzero(plain_bits != ref)),
             "control_fp32_native_different": int(fp32_diff.sum()),
+            "fp32_control_method": method,
             "fp32_control_tile": tile,
             "sha256_full_bf16": sha(bf16_bits),
             "sha256_full_fp32_rounded": sha(plain_bits),
@@ -518,6 +593,8 @@ class Case:
             ),
             "checked_products": products(x, w, local_x, local_w, group.split_k, changed.reshape(t, -1)),
         }
+        if method == "wmma_k16":
+            row["sha256_wmma_fp32"] = sha(cpu_bits(control))
         obs = self.observations[p.key]
         require(
             obs["inputs"] == [group.source] and obs["derived"],
@@ -595,16 +672,22 @@ class Case:
 
 
 @torch.inference_mode()
-def run(case, library, tile, up_rows=0, dynamic=False):
+def run(case, library, tile, up_rows=0, dynamic=False, calibrate_controls=False):
     torch.cuda.set_device(case.device)
     torch.set_float32_matmul_precision("highest")
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     api = Gemm(library, dynamic)
     try:
+        if calibrate_controls:
+            require(dynamic, "Synthetic calibration requires --dynamic")
+            api.calibrated, calibration = calibrate(api, case.device, case.engine.n)
         for group in groups():
             case.run_group(api, group, tile, up_rows)
         report = case.report(api)
         report.update(tile=tile, up_rows=up_rows, dynamic_libraries=api.libraries)
+        if calibrate_controls:
+            calibration["environment"] = linear_schedule.environment(report)
+            report["fp32_calibration"] = calibration
         return report
     finally:
         api.close()
@@ -637,8 +720,11 @@ def self_test(api):
     # final tile, and four independently pitched writes per output row.
     x, w = (torch.randint(-3, 4, (m, 512), generator=rng).to(BF) for m in (37, 128))
     actual = api(x.cuda(), w.cuda(), tile=17, parts=4)
-    identical(cpu_bits(actual), cpu_bits(x.float() @ w.float().T), "pitched GEMM")
-    return {"status": "exact", "narrow_fp32": count, "gemm_fp32": actual.numel()}
+    expected = cpu_bits(x.float() @ w.float().T)
+    identical(cpu_bits(actual), expected, "pitched GEMM")
+    ordered = api.wmma(x.cuda(), w.cuda())
+    identical(cpu_bits(ordered), expected, "ordered WMMA")
+    return dict(status="exact", narrow_fp32=count, gemm_fp32=actual.numel(), wmma_fp32=ordered.numel())
 
 
 def main():
@@ -651,6 +737,9 @@ def main():
     parser.add_argument("--tile", choices=(0, 1024, 2048, 4096), type=int, default=1024)
     parser.add_argument("--up-rows", type=int, default=0, help="MLP gate/up tile rows (0 disables tiling)")
     parser.add_argument("--dynamic", action="store_true", help="use runtime cuBLAS and cuBLASLt")
+    parser.add_argument(
+        "--calibrate-controls", action="store_true", help="freeze FP32 controls on two synthetic seeds"
+    )
     parser.add_argument("--library", type=Path)
     parser.add_argument("--compile-only", type=Path)
     parser.add_argument("--self-test", action="store_true")
@@ -678,7 +767,9 @@ def main():
                 print(json.dumps(report))
                 return 0
             case = Case(args.cuda, args.merged, args.replay, MODEL, args.device)
-            report = run(case, lib, args.tile, args.up_rows, args.dynamic)
+            report = run(
+                case, lib, args.tile, args.up_rows, args.dynamic, args.calibrate_controls
+            )
     except AssertionError as exc:
         print(json.dumps({"status": "unresolved", "error": str(exc)}))
         return 1

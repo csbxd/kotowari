@@ -93,8 +93,8 @@ merged="$out/merged"
 "$py" -m checks.native_replay --device cuda:0 "$merged" > "$out/replay.json" || test "$?" = 1
 "$py" -m checks.native_text_tree --device cuda:0 --replay "$out/replay.json" "$merged" > "$out/tree.json"
 "$py" -m checks.reduce_attention "$merged" --device cuda:0 --replay "$out/replay.json" > "$out/attention.json"
-"$py" -m checks.reduce_linear --device cuda:0 --dynamic "$raw" "$merged" "$out/replay.json" > "$out/linear.json"
-"$py" -m checks.native_text_coverage "$ref" "$merged" --require-paired --cuda "$raw" --blas-dir "$blas" \
+"$py" -m checks.reduce_linear --device cuda:0 --dynamic --calibrate-controls "$raw" "$merged" "$out/replay.json" > "$out/linear.json"
+"$py" -m checks.native_text_coverage "$ref" "$merged" --require-paired --require-calibrated --cuda "$raw" --blas-dir "$blas" \
     --replay "$out/replay.json" \
     --tree "$out/tree.json" --attention "$out/attention.json" --linear "$out/linear.json" \
     | tee "$out/coverage.json"

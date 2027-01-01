@@ -2,8 +2,10 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 using BF = __nv_bfloat16;
+namespace wm = nvcuda::wmma;
 
 extern "C" int check_open(cublasHandle_t *handle, cudaStream_t stream, int *version) {
     auto status = cublasCreate(handle);
@@ -22,6 +24,34 @@ extern "C" int check_close(cublasHandle_t handle) {
 
 extern "C" int check_workspace(cublasHandle_t handle, void *storage, size_t bytes) {
     return cublasSetWorkspace(handle, storage, bytes);
+}
+
+// One warp owns a 16x16 output tile. Keep one FP32 fragment across all K
+// slices, with no split-K sum and no intermediate conversion to BF16.
+__global__ void ordered_wmma(const BF *x, const BF *w, float *out, int n, int k) {
+    const int row = blockIdx.y * 16, col = blockIdx.x * 16;
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+    wm::fill_fragment(acc, 0.f);
+    for (int j = 0; j < k; j += 16) {
+        wm::fragment<wm::matrix_a, 16, 16, 16, BF, wm::row_major> a;
+        wm::fragment<wm::matrix_b, 16, 16, 16, BF, wm::col_major> b;
+        wm::load_matrix_sync(a, x + row * k + j, k);
+        wm::load_matrix_sync(b, w + col * k + j, k);
+        wm::mma_sync(acc, a, b, acc);
+    }
+    wm::store_matrix_sync(out + row * n + col, acc, n, wm::mem_row_major);
+}
+
+extern "C" int check_wmma_fp32(cublasHandle_t handle, const BF *x, const BF *w, float *out,
+                               int t, int n, int k) {
+    if (t <= 0 || n <= 0 || k <= 0 || t % 16 || n % 16 || k % 16)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    cudaStream_t stream;
+    auto status = cublasGetStream(handle, &stream);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        return status;
+    ordered_wmma<<<dim3(n / 16, t / 16), 32, 0, stream>>>(x, w, out, n, k);
+    return cudaGetLastError();
 }
 
 // One block per dot product. For lane L, the K coordinates are 256z+8L+j.

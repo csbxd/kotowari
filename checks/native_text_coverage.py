@@ -18,7 +18,9 @@ from pathlib import Path
 
 import numpy as np
 
+from checks import linear_schedule
 from checks.compare_traces import (
+    H,
     Engine,
     LAYERS,
     MEDIA,
@@ -139,6 +141,8 @@ CONTROL_KEYS = {
 }
 # Fixed before data validation. No selection based on observed error.
 CONTROL_TILES = {(275, 4096, 6656): [64, 4096], (275, 6656, 19968): [128, 5120]}
+WMMA_SHAPES = {(193, 6656, 4096), (193, 6656, 19968)}
+METHOD_KEYS = {"fp32_control_method", "sha256_wmma_fp32"}
 
 
 def count_field(n, limit, key):
@@ -155,10 +159,54 @@ def bf16_hex(bits):
     return f"{(value + 0x7FFF + ((value >> 16) & 1)) >> 16:04x}"
 
 
-def paired_controls(key, w, shape, width):
+def calibrated_methods(report):
+    """Replay the candidate order using only the synthetic evidence."""
+    data = report["fp32_calibration"]
+    require(
+        data["version"] == 2
+        and data["seeds"] == list(linear_schedule.SEEDS)
+        and data["environment"] == linear_schedule.environment(report),
+        "Unexpected calibration policy or environment",
+    )
+    selected = {(VOCAB, H): "full"}
+    for nk, row in zip(linear_schedule.PROJECTIONS, data["projections"], strict=True):
+        require(row["shape"] == [report["tokens"], *nk], "Unexpected synthetic shape")
+        method = row["method"]
+        choices = linear_schedule.candidates(nk)
+        require(method in choices, "Invalid calibrated control")
+        pilot, holdout = row["pilot"], row["holdout"]
+        require(pilot["native"] != holdout["native"], "Duplicate calibration trial")
+        prefix = choices[: choices.index(method) + 1]
+        for trial, expected in ((pilot, prefix), (holdout, (method,))):
+            native = check_digest(trial["native"])
+            require(trial["bf16"] == native, "Synthetic BF16 control differs")
+            for attempt, name in zip(trial["attempts"], expected, strict=True):
+                require(attempt["method"] == name, "Incorrect synthetic control order")
+                exact = check_digest(attempt["sha256"]) == native
+                require(exact == (name == method), "Expected first exact match and exact holdout")
+        selected[nk] = method
+    return selected
+
+
+def paired_controls(key, w, shape, width, calibrated=None):
     """Validate both required controls. Preserve the original untiled comparison."""
     size = math.prod(shape)
-    expected = CONTROL_TILES.get((shape[0], math.prod(shape[1:]), width))
+    dims = shape[0], math.prod(shape[1:]), width
+    expected = CONTROL_TILES.get(dims)
+    # Archived reports had only the full and tiled controls. A new report
+    # declares a single fixed method on every row, including unchanged rows.
+    method = "tiled" if expected else "full"
+    if calibrated is not None:
+        method = calibrated[dims[1:]]
+        expected = list(linear_schedule.TILES[dims[1:]]) if method == "tiled" else None
+    elif "fp32_control_method" in w and dims in WMMA_SHAPES:
+        method = "wmma_k16"
+    if "fp32_control_method" in w or calibrated is not None:
+        require(w.get("fp32_control_method") == method, f"Wrong FP32 control method at {key}")
+    if method == "wmma_k16":
+        check_digest(w.get("sha256_wmma_fp32"))
+    else:
+        require("sha256_wmma_fp32" not in w, f"Unexpected WMMA digest at {key}")
     require(w["fp32_control_tile"] == expected, f"Wrong control tile at {key}")
     original = w["sha256_native_bytes"]
     for field, digest in (
@@ -175,7 +223,7 @@ def paired_controls(key, w, shape, width):
     require(max(a, b) <= union <= min(size, a + b), f"Wrong control union at {key}")
     if w["sha256_full_bf16"] == w["sha256_control_fp32_rounded"]:
         require(a == b == union, f"Inconsistent paired counts at {key}")
-    if expected is None:
+    if method == "full":
         require(
             plain == b and w["sha256_full_fp32_rounded"] == w["sha256_control_fp32_rounded"],
             f"Untiled FP32 output changed at {key}",
@@ -194,7 +242,7 @@ def paired_controls(key, w, shape, width):
             require(w["full_bf16"] == w["native_bits"], f"Wrong BF16 control value at {key}")
         if not b:
             require(bf16_hex(w["control_fp32"]) == w["native_bits"], f"Wrong FP32 control value at {key}")
-        if expected is None:
+        if method == "full":
             require(w["control_fp32"] == w["full_fp32"], f"Changed FP32 sample at {key}")
     for field in (*RANK_COUNTS, "rank_bf16_sha256"):
         require(isinstance(w[field], list) and len(w[field]) == 2, f"Missing {field} at {key}")
@@ -245,11 +293,17 @@ class LinearEvidence:
         self.merged = merged
         rows = report["observations"]
         flags = [
-            bool((CONTROL_KEYS | {"full_bf16", "control_fp32"}).intersection(w)) for w in rows.values()
+            bool((CONTROL_KEYS | METHOD_KEYS | {"full_bf16", "control_fp32"}).intersection(w))
+            for w in rows.values()
         ]
         self.paired = any(flags) or bool(
             {*CONTROL_COUNTS, *RANK_COUNTS, "native_workspace_bytes"} & report.keys()
         )
+        if any(METHOD_KEYS.intersection(w) for w in rows.values()):
+            require(
+                all("fp32_control_method" in w for w in rows.values()),
+                "Incomplete FP32 control methods",
+            )
         if self.paired:
             require(
                 all(flags) and all(CONTROL_KEYS <= w.keys() for w in rows.values()),
@@ -297,6 +351,17 @@ class LinearEvidence:
                     with (args.blas_dir / name).open("rb") as f:
                         require(hashlib.file_digest(f, "sha256").hexdigest() == digest, f"Wrong {name}")
                 self.providers[name] = digest
+        self.calibrated = None
+        if "fp32_calibration" in report:
+            require(
+                self.paired
+                and all("fp32_control_method" in w for w in rows.values())
+                and native_hashes == len(rows),
+                "Incomplete calibrated controls",
+            )
+            self.calibrated = calibrated_methods(report)
+        elif getattr(args, "require_calibrated", False):
+            raise ValueError("Missing FP32 calibration")
         self.engine = Engine(args.cuda) if args.cuda else None
         if self.engine:
             require(
@@ -353,7 +418,7 @@ class LinearEvidence:
                 require(sample == row["native_bits"], f"Wrong unsplit sample at {key}")
         ranks = self.raw_ranks(field, w, shape, width) if self.engine else None
         if self.paired:
-            paired_controls(key, w, shape, width)
+            paired_controls(key, w, shape, width, self.calibrated)
             if not w["split_k"]:
                 rounded = [np.ascontiguousarray(x) for x in np.split(recorded, 2, axis=1)]
             elif ranks is not None:
@@ -393,7 +458,9 @@ class LinearEvidence:
             raw_sources_rechecked=len(self.sources),
             rank_files=self.report["fp32_rank_files"],
             native_hashes=self.report["native_hashes"],
+            synthetic_calibration=self.calibrated is not None,
             tiled_fp32_controls=sum(bool(w.get("fp32_control_tile")) for w in rows),
+            wmma_fp32_controls=sum(w.get("fp32_control_method") == "wmma_k16" for w in rows),
             **totals,
         )
 
@@ -708,6 +775,9 @@ def main():
     )
     parser.add_argument(
         "--require-paired", action="store_true", help="require both BF16 and FP32 GEMM controls"
+    )
+    parser.add_argument(
+        "--require-calibrated", action="store_true", help="require synthetic FP32 calibration"
     )
     parser.add_argument(
         "--cuda", type=Path, help="recheck rank inputs and FP32 accumulators from this raw case"
