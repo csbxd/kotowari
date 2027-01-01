@@ -3,7 +3,7 @@ import random
 import numpy as np
 from tokenizers import Tokenizer
 
-from kotowari.paths import TOKENIZER
+from checks.paths import TOKENIZER
 
 tok = Tokenizer.from_file(TOKENIZER)
 
@@ -25,7 +25,9 @@ block = ids(
         for i in range(9600)
     )
 )
-for n in [100000, 1048576 - 128]:
+# The 40-token case leaves exactly the step-by-step diagnostic budget.
+# Keep the 128-token case last, so the full-prefill suffix extends that case.
+for n in [100000, 1048576 - 40, 1048576 - 128]:
     x = tok.encode(
         "Archive search and Python programming task. Three important records give the unique project access codes for Orion, Vega and Lyra. Remember all three exactly.\nBEGIN ARCHIVE\n"
     ).ids
@@ -53,6 +55,11 @@ for n in [100000, 1048576 - 128]:
     x.extend(tail)
     assert len(x) == n
     np.array(x, dtype="<i4").tofile(f"tests/{n}.bin")
+    if n == 100000:
+        np.array(x[:2049], dtype="<i4").tofile("tests/boundary.bin")
+        # First 256-query sliding block with 2047 past keys and a real
+        # extra masked column. The shorter boundary case cannot enter it.
+        np.array(x[:2305], dtype="<i4").tofile("tests/aligned.bin")
 # The extra 128 genuine prompt tokens are for the full-prefill branch
 # only, with no retrieval answer in the suffix.
 extra = ids(

@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::path::PathBuf;
 
 pub const CAP: usize = 1_048_576;
 pub const VOCAB: usize = 202_048;
@@ -37,9 +38,29 @@ pub struct Prepared {
     pub forced: Vec<Vec<u32>>,
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Timing {
+    pub cache_n: usize,
+    pub prompt_n: usize,
+    pub prompt_ms: f64,
+}
+
 pub struct Token {
     pub id: u32,
     pub probs: Option<Vec<(u32, f64)>>,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub model: PathBuf,
+    pub binary: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub api_key_file: PathBuf,
+    pub chunk: usize,
+    pub width: usize,
+    pub scale: f32,
+    pub spec: String,
 }
 
 pub mod assets;
@@ -48,3 +69,4 @@ pub mod media;
 pub mod render;
 pub mod request;
 pub mod responses;
+pub mod slot;

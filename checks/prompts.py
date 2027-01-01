@@ -1,7 +1,7 @@
 import numpy as np
 from tokenizers import Tokenizer
 
-from kotowari.paths import TOKENIZER
+from checks.paths import TOKENIZER
 
 tok = Tokenizer.from_file(TOKENIZER)
 prompts = dict(
@@ -14,3 +14,5 @@ for name, v in prompts.items():
     x = tok.encode(v).ids
     print(name, len(x))
     np.array(x, dtype="i").tofile(f"tests/{name}.bin")
+    if name == "code":
+        np.array(x[:8], dtype="<i4").tofile("tests/narrow.bin")
