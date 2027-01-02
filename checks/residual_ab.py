@@ -27,6 +27,7 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import (
     MuseGlimmerConfig,
 )
 
+from checks import directions
 from checks.paths import MODEL
 
 torch.set_num_threads(10)
@@ -125,9 +126,7 @@ def main():
     assert xb.dtype == bf and torch.equal(xb, xf)
     pos = pos[None]
     rotary = muse.MuseGlimmerTextRotaryEmbedding(cfg)(xb, pos)
-    vbytes = Path("direction.bin").read_bytes()
-    digest = hashlib.sha256(vbytes).hexdigest()
-    assert digest == "82f1a21fa787cc3f733d1fcd6e1c5475b90c013294749e36b1b217a8e734c75b"
+    _, vbytes = directions.verify(directions.source_path(), Path("direction.bin"))
     vec = torch.from_numpy(np.frombuffer(vbytes, "<f4").copy().reshape(51, cfg.hidden_size))
     start = time.monotonic()
     for i in range(cfg.num_hidden_layers):
@@ -174,7 +173,7 @@ def main():
         implementation=cfg._attn_implementation,
         device="cpu",
         sha256_modeling=hashlib.sha256(Path(muse.__file__).read_bytes()).hexdigest(),
-        sha256_directions=digest,
+        sha256_directions=hashlib.sha256(vbytes).hexdigest(),
         num_layers=cfg.num_hidden_layers,
         fixtures={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths},
         token_counts={n: len(x) for n, x in zip(names, samples)},

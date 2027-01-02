@@ -55,11 +55,15 @@ def native(folder):
     require(report["same_inputs"]["unexplained"] == 0, "Unexplained same-input differences")
     source = read(baseline)
     if source["sp"]:
-        from .directions import LAYERS, SOURCE, WIDTH
+        import hashlib
 
+        from .directions import LAYERS, WIDTH, normalized, source_path
+
+        digest, vectors = normalized(source_path())
         directions = read(folder / "directions.json")
         require(
-            directions["source_sha256"] == SOURCE
+            directions["source_sha256"] == digest
+            and directions["sha256_directions"] == hashlib.sha256(vectors).hexdigest()
             and directions["sha256_directions"] == source["sha256_directions"]
             and directions["layers"] == LAYERS
             and directions["elements"] == LAYERS * WIDTH

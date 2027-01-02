@@ -35,7 +35,7 @@ python -m checks.native_text --device cuda:0 --out validation/hf-mixed \
 - SP 在编号 1 至 51 的层输出上额外做方向投影。原始层输出先保存为 BF16，
   用 FP32 计算点积、乘强度、乘方向和减法，随即恢复为 BF16。默认方向为
   `direction.bin` 中的 51 行 FP32 单位向量。编号 0 和强度 0 跳过投影。
-  [方向验证](../checks/directions.py)按固定 GGUF 摘要、各个名称和偏移读出
+  [方向验证](../checks/directions.py)从[配置的 GGUF](service.md#配置-sp-方向) 按名称和偏移读出
   `direction.1` 到 `direction.51`，以 `math.fsum` 独立计算平方和及 FP64 范数。
   验证器逐位核对准备的 339,456 个 FP32 分量，并将摘要绑定到双卡轨迹与原生前向。
 - 默认保存所有位置、全部 202048 个词项的 logits。`--tail N` 只保留每条提示最后

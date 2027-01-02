@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{CAP, VOCAB};
 
+mod directions;
+
 const H: usize = 6656;
 const FF: usize = 19968;
 const LAYERS: usize = 52;
@@ -409,36 +411,6 @@ impl Index {
     }
 }
 
-fn directions(file: &Path) -> Result<Vec<u8>> {
-    // The digest pins the GGUF v3 header and directory as well as its 51
-    // contiguous, little-endian F32 direction vectors in layer order.
-    const SHA256: &str = "9665431790c4797100c66a4c48a0e548ee8cb06e43db078e3841bfbdd9d165fe";
-    const HEADER: usize = 2432;
-    const SIZE: usize = HEADER + (LAYERS - 1) * H * 4;
-    let mut bytes = Vec::with_capacity(SIZE);
-    File::open(file)?
-        .take(SIZE as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() == SIZE && format!("{:x}", Sha256::digest(&bytes)) == SHA256,
-        "unrecognized direction GGUF"
-    );
-    let mut output = Vec::with_capacity(SIZE - HEADER);
-    for row in bytes[HEADER..].as_chunks::<{ H * 4 }>().0 {
-        let values = row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_le_bytes(*bytes) as f64);
-        let norm = values.clone().map(|x| x * x).sum::<f64>().sqrt();
-        ensure!(norm.is_finite() && norm > 0.0, "invalid direction vector");
-        for x in values {
-            output.extend_from_slice(&((x / norm) as f32).to_le_bytes());
-        }
-    }
-    Ok(output)
-}
-
 fn publish(output: &Path, files: &[(&str, &[u8])]) -> Result<()> {
     fs::create_dir_all(output)?;
     // Serialize publishers so concurrent checkpoint preparations cannot interleave.
@@ -462,7 +434,12 @@ fn publish(output: &Path, files: &[(&str, &[u8])]) -> Result<()> {
     Ok(cleanup?)
 }
 
-pub fn prepare(model: &Path, direction: &Path, output: &Path) -> Result<()> {
+pub fn prepare(
+    model: &Path,
+    direction: &Path,
+    direction_sha256: Option<&str>,
+    output: &Path,
+) -> Result<()> {
     let model = model
         .canonicalize()
         .with_context(|| format!("resolve {}", model.display()))?;
@@ -486,7 +463,8 @@ pub fn prepare(model: &Path, direction: &Path, output: &Path) -> Result<()> {
         .shard(&path)
         .with_context(|| format!("read {}", path.display()))?;
     let draft = draft.draft()?;
-    let vectors = directions(direction).with_context(|| format!("read {}", direction.display()))?;
+    let vectors = directions::load(direction, direction_sha256)
+        .with_context(|| format!("read {}", direction.display()))?;
     publish(
         output,
         &[

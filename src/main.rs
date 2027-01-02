@@ -31,6 +31,9 @@ enum Command {
         paths: Model,
         #[arg(long, env = "KOTOWARI_DIRECTION_FILE")]
         direction: Option<PathBuf>,
+        /// Optionally pin the SHA-256 of the source SP GGUF.
+        #[arg(long, env = "KOTOWARI_DIRECTION_SHA256")]
+        direction_sha256: Option<String>,
         #[arg(long, default_value = ".")]
         output: PathBuf,
     },
@@ -239,12 +242,13 @@ async fn main() -> Result<()> {
         Command::Prepare {
             paths,
             direction,
+            direction_sha256,
             output,
         } => {
             let model = paths.path()?;
             let direction = direction
                 .unwrap_or_else(|| model.join("../Muse-Glimmer-1.5-30B-refusal-direction.gguf"));
-            assets::prepare(&model, &direction, &output)
+            assets::prepare(&model, &direction, direction_sha256.as_deref(), &output)
         }
         Command::Serve {
             engine: e,

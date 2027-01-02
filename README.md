@@ -15,7 +15,7 @@ Rust 主机需要 Rust 1.89 或更新版本（2024 版次）、C 编译器、pkg
 
 完整构建使用 Linux x86-64、两张支持双向 CUDA peer access 的 32 GB 卡、CUDA Toolkit 13.4、C++17 编译器、GNU Make、Bash 和 Git。首次构建需要访问 Cargo 注册表和上游依赖。
 
-将 [Coder393 BF16 发布目录](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink/tree/3e1508a670e83a619ee9b7d932455bfc4b752ede/BF16) 及 [SP 方向文件](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction) 放在本机。当前构建同时准备两个别名。
+将 [Coder393 BF16 发布目录](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink/tree/3e1508a670e83a619ee9b7d932455bfc4b752ede/BF16) 和自行选择的 [SP 方向文件](docs/service.md#配置-sp-方向) 放在本机。构建时同时准备两个别名，只有 `coder393-sp` 使用这份方向。
 
 ```text
 ~/models/coder393/
@@ -32,6 +32,8 @@ Rust 主机需要 Rust 1.89 或更新版本（2024 版次）、C 编译器、pkg
 └── Muse-Glimmer-1.5-30B-refusal-direction.gguf
 ```
 
+上面是默认路径。使用其他路径时，构建前将 `KOTOWARI_MODEL_DIR` 指向含 `config.json` 的 BF16 目录，将 `KOTOWARI_DIRECTION_FILE` 指向方向 GGUF。模型目录路径不能包含空白字符。可选的 `KOTOWARI_DIRECTION_SHA256` 用于核对方向文件的 SHA-256。
+
 ```bash
 git clone https://github.com/csbxd/kotowari.git
 cd kotowari
@@ -42,7 +44,7 @@ ldd build/kotowari | grep libcublas
 
 检查两份 cuBLAS 库都来自 `build/blas/`。若显示其他位置，检查 `LD_LIBRARY_PATH` 中是否有优先加载的同名库，见[视觉验证](docs/native-vision.md)。
 
-使用其他路径时，在构建和运行前设置 `KOTOWARI_MODEL_DIR` 和 `KOTOWARI_DIRECTION_FILE`。模型目录指向含 `config.json` 的 BF16 目录，路径不能包含空白字符。更换模型目录后运行 `./scripts/prepare_model.sh`。完整的 `verify` 命令会按固定的发布者清单读取 23 个文件。systemd 服务每次启动前都做完整核验，再准备索引和方向文件。直接调用 CLI 时可单独执行上述核验。
+更换模型目录或方向文件后，更新环境变量并运行 `./scripts/prepare_model.sh`，再重新启动 CLI 或前台服务。使用 systemd 时，修改 `~/.config/kotowari/server.env` 后重启用户服务即可。每次启动前，systemd 都会先调用 `verify`，按发布者清单核验 23 个模型文件，再运行 `prepare` 生成索引和方向文件。
 
 [CUDA 依赖](scripts/prepare_cuda.sh)固定 FlashAttention 与 CUTLASS 的版本。目标模型使用原生精度边界的注意力内核，草稿模型使用 FlashAttention。[数值库准备脚本](scripts/prepare_blas.sh)按摘要固定与参考环境一致的 NVIDIA cuBLAS 和 cuBLASLt 13.4.3.11。可设置 `KOTOWARI_CUBLAS_DIR` 指向已有的两份共享库，或让脚本用 curl 和 unzip 提取官方安装包。仓库不分发权重和第三方库文件。
 

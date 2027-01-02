@@ -54,7 +54,7 @@ refenv/bin/python -m checks.fixtures
 CUDA_VISIBLE_DEVICES='' refenv/bin/python -m unittest \
   checks.native_text_test checks.native_vision_test checks.test_compare_traces \
   checks.test_reduce_attention checks.test_long_attention checks.harness_test \
-  checks.test_score_audit checks.test_linear_controls checks.test_linear_schedule \
+  checks.test_directions checks.test_score_audit checks.test_linear_controls checks.test_linear_schedule \
   checks.test_dense_head checks.test_vision_attention
 refenv/bin/python -m checks.compare_render --extended --model "$KOTOWARI_MODEL_DIR" --binary target/release/kotowari
 refenv/bin/python -m checks.media_parity --extended --model "$KOTOWARI_MODEL_DIR" --binary target/release/kotowari
@@ -93,6 +93,7 @@ KOTOWARI_ATTENTION_GPU_TEST=1 refenv/bin/python -m unittest checks.test_reduce_a
 ./scripts/verify_native.sh tests/zh.bin validation/zh
 ./scripts/verify_native.sh tests/reason.bin validation/reason
 ./scripts/verify_native.sh tests/narrow.bin validation/narrow
+# 自定义路径时，请将 KOTOWARI_DIRECTION_FILE 导出给准备、采集和复核命令。
 SP=1 ./scripts/verify_native.sh tests/code.bin validation/sp
 ./scripts/verify_native.sh tests/visual.bin validation/visual tests/code.png
 ./scripts/verify_native.sh tests/boundary.bin validation/boundary

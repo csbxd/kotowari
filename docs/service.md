@@ -93,7 +93,20 @@ print(reply["choices"][0]["message"]["content"])
 | `--spec` | 无 | `dflash` |
 | `--width` | 无 | `8`，取值范围 2 到 16 |
 
-两种别名共用一份主模型。SP 的 51 条方向从第 1 层起应用，在 FFN 残差相加后、草稿特征取样前投影，最后一层在最终归一化前投影。第 0 层和普通版跳过投影。投影在 FP32 中计算，结果写回 BF16。普通版不经过投影。
+## 配置 SP 方向
+
+两个别名共用一份主模型。`coder393` 跳过投影。`coder393-sp` 在第 1 至 51 层的 FFN 残差相加后、草稿特征取样前执行投影，最后一层在最终归一化前投影。第 0 层跳过投影。投影在 FP32 中计算，结果写回 BF16。
+
+`prepare` 每次读取一个方向文件，逐行归一化后写入 `direction.bin`。CUDA 工作进程只在启动时加载该文件。更换方向无需重新编译。
+
+| `prepare` 参数 | 环境变量 | 默认行为 |
+|---|---|---|
+| `--direction` | `KOTOWARI_DIRECTION_FILE` | 读取 BF16 目录上一级的 `Muse-Glimmer-1.5-30B-refusal-direction.gguf` |
+| `--direction-sha256` | `KOTOWARI_DIRECTION_SHA256` | 校验文件结构和向量并记录实际摘要。指定摘要后还要求来源文件与之匹配 |
+
+输入须为小端 GGUF v3 控制向量文件。整模和 LoRA 不能直接使用。元数据支持标量和字符串，不支持数组。必需字段为 `general.architecture=controlvector`、`controlvector.model_hint=muse-glimmer` 和 `controlvector.layer_count=51`。张量名为 `direction.1` 到 `direction.51`，每个张量为一维 F32 向量，含 6656 个有限值，范数须大于零。
+
+直接使用 CLI 或前台服务时，先运行 `./target/release/kotowari prepare --direction /path/to/direction.gguf`，再启动 `run` 或 `serve`。使用 systemd 时，在 `~/.config/kotowari/server.env` 中设置方向文件的绝对路径，然后运行 `systemctl --user restart kotowari.service` 自动重新准备。若设置过预期摘要，换文件时一并更新。
 
 ## systemd 用户服务
 
