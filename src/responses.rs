@@ -597,6 +597,7 @@ impl Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MODELS;
 
     fn usage() -> Value {
         json!({"prompt_tokens":37,"prompt_tokens_details":{"cached_tokens":9,"cache_write_tokens":28},
@@ -605,7 +606,7 @@ mod tests {
 
     fn request(stream: bool) -> Value {
         json!({
-            "model":"coder393-sp","input":"inspect","instructions":"be concise","store":false,
+            "model":MODELS[1],"input":"inspect","instructions":"be concise","store":false,
             "reasoning":{"effort":"low","summary":"auto"},"include":["reasoning.encrypted_content"],
             "client_metadata":{"client":"codex"},"stream":stream,"max_output_tokens":128,
             "parallel_tool_calls":true,"prompt_cache_key":"thread",
@@ -633,7 +634,7 @@ mod tests {
         assert_eq!(chat["reasoning_effort"], "low");
         assert_eq!(chat["max_tokens"], 128);
         assert_eq!(chat["prompt_cache_key"], "thread");
-        let mut events = r.start("coder393-sp", 123);
+        let mut events = r.start(MODELS[1], 123);
         for d in [
             json!({"reasoning_content":"plan"}),
             json!({"content":"checking","phase":"commentary"}),
@@ -703,7 +704,7 @@ mod tests {
         let (chat, mut r) = prepare(body).unwrap();
         assert_eq!(chat["tool_choice"]["name"], "fs.read");
         assert_eq!(chat["messages"][1]["role"], "developer");
-        assert!(r.start("coder393-sp", 123).is_empty());
+        assert!(r.start(MODELS[1], 123).is_empty());
         for text in ["你", "好"] {
             assert!(r.delta(&json!({"content":text})).is_empty());
         }
@@ -777,7 +778,7 @@ mod tests {
     fn incomplete_and_failed_calls_do_not_signal_execution() {
         for failed in [true, false] {
             let (_, mut r) = prepare(request(true)).unwrap();
-            let mut events = r.start("coder393", 1);
+            let mut events = r.start(MODELS[0], 1);
             events.extend(r.delta(&call()));
             let end = if failed {
                 r.error("generation failed")
@@ -816,7 +817,7 @@ mod tests {
             assert_eq!(n.body, expected.body);
             assert_eq!(n.cache_key, expected.cache_key);
             assert_eq!(n.body["parallel_tool_calls"], true);
-            r.start("coder393-sp", 123);
+            r.start(MODELS[1], 123);
             let (result, _) = r.finish("stop", &usage());
             assert_eq!(result["image"]["context_compression"], "disabled");
             assert_eq!(result["max_tool_calls"], 1);
@@ -865,7 +866,7 @@ mod tests {
     #[test]
     fn incomplete_invocations_and_results_cannot_be_replayed_as_complete() {
         let (_, mut r) = prepare(request(false)).unwrap();
-        r.start("coder393", 123);
+        r.start(MODELS[0], 123);
         r.delta(&call());
         let (partial, _) = r.finish("length", &usage());
         assert_eq!(partial["output"][0]["arguments"], "");

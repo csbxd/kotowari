@@ -13,8 +13,8 @@ import urllib.request
 from pathlib import Path
 
 from .harness_wire import completion_stream, decode, events, validate
+from .model_ids import BASE, OFFICIAL, SP
 
-BASE, SP = "coder393", "coder393-sp"
 FIXTURES = Path("tests")
 
 
@@ -86,7 +86,7 @@ def test():
     ctx = api("/props")["default_generation_settings"]["n_ctx"]
     expected = [BASE, SP]
     if os.getenv("KOTOWARI_TEST_DUAL") == "1":
-        expected.extend(["glimmer", "glimmer-sp"])
+        expected.extend(OFFICIAL)
     assert ids == expected and ctx == 1048576
     record(
         "endpoint",
@@ -96,7 +96,7 @@ def test():
     )
     for url, params, authorized, status in [
         (models, None, False, 401),
-        (chat, {"model": "coder393-typo"}, True, 404),
+        (chat, {"model": BASE + "-typo"}, True, 404),
         (chat, {"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bad"}, True, 400),
         (raw, {"prompt": "x", "max_tokens": 1048576}, True, 400),
         (raw, {"prompt": [-1]}, True, 400),
@@ -133,7 +133,7 @@ def test():
     assert len(mem) == 2 and mem[0][0] == mem[1][0]
     assert refs[BASE] != refs[SP]
     for model in ids:
-        k = 64 if model in ("glimmer", "glimmer-sp") else 20
+        k = 64 if model in OFFICIAL else 20
         params = dict(model=model, prompt=prompt, temperature=1, seed=393, max_tokens=12)
         defaults = api(raw, params)["choices"]
         assert api(raw, dict(params, top_k=k))["choices"] == defaults

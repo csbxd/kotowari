@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from .model_ids import BASE, OFFICIAL, SP
+else:
+    from model_ids import BASE, OFFICIAL, SP
+
 
 def run(model, image=False):
     command = [
@@ -70,5 +75,8 @@ def run(model, image=False):
 
 
 if __name__ == "__main__":
-    run("coder393")
-    run("coder393-sp", True)
+    run(BASE)
+    run(SP, True)
+    if os.getenv("KOTOWARI_TEST_DUAL") == "1":
+        run(OFFICIAL[0])
+        run(OFFICIAL[1], True)

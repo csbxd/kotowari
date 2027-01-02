@@ -102,6 +102,12 @@ async fn metadata_auth_and_readiness() -> Result<()> {
 
 #[tokio::test]
 async fn model_list_and_all_request_types_use_the_same_aliases() -> Result<()> {
+    let expected = [
+        "muse-glimmer-1.5-coder393",
+        "muse-glimmer-1.5-coder393-sp",
+        "muse-glimmer-1.5",
+        "muse-glimmer-1.5-sp",
+    ];
     for models in [&MODELS[..], &DUAL_MODELS[..]] {
         let (api, _jobs) = Api::new(Sha256::digest(b"key").into(), models);
         let auth = ["Bearer key"];
@@ -109,7 +115,7 @@ async fn model_list_and_all_request_types_use_the_same_aliases() -> Result<()> {
         assert_eq!(list["data"].as_array().unwrap().len(), models.len());
         let mut render = Renderer::for_test(tokenizer(), "x")?;
         render.models = models;
-        for (i, name) in DUAL_MODELS.iter().enumerate() {
+        for (i, name) in expected.iter().enumerate() {
             let path = format!("/v1/models/{name}");
             let (status, details) = get(&api, &path, &auth).await?;
             if i < models.len() {

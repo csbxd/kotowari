@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .model_ids import BASE
 from .native_vision import process_image
 
 
@@ -80,7 +81,7 @@ def make():
     (folder / "patches.bin").write_bytes(patches)
 
 
-def visual(name="code.png", model="coder393", question=None):
+def visual(name="code.png", model=BASE, question=None):
     question = (
         question
         or {

@@ -27,6 +27,7 @@ from PIL import Image
 from transformers import AutoProcessor
 from transformers.image_utils import load_image
 
+from checks.model_ids import BASE
 from checks.native_vision import SOURCE_HASHES, VERSIONS, Trace, digest, load_model, write_json
 from checks.paths import MODEL
 
@@ -112,7 +113,7 @@ def request(frames, height, width, fps):
         video["fps"] = fps
     parts = [video, {"type": "text", "text": "Describe the changes in order."}]
     return {
-        "model": "coder393",
+        "model": BASE,
         "reasoning_effort": "low",
         "max_tokens": 64,
         "temperature": 0,

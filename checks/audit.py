@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .checkpoint_pair import OFFICIAL_LIST, OFFICIAL_REV, pinned_list
 from .compare_traces import VOCAB, require, unique
+from .model_ids import BASE, SP
 from .native_text_coverage import check_digest, run as coverage
 
 RELEASE = "3e1508a670e83a619ee9b7d932455bfc4b752ede"
@@ -251,7 +252,7 @@ def slot(record):
         for field in ("scores_sha256",) if scores_only else ("scores_sha256", "tokens_sha256"):
             require(a[field] == b[field], f"{a['case']} changed {field}")
 
-    for name in ("coder393", "coder393-sp"):
+    for name in (BASE, SP):
         seed = one("turn_seed", model=name)
         require(
             seed["tokens"] > 0 and seed["timing"]["cache_n"] == 0 and seed["timing"]["prompt_n"] > 4096,
@@ -264,7 +265,7 @@ def slot(record):
         match(one("turn_edit", model=name), one("turn_edit_cold", model=name))
     projected = {"sp": 1, "sp_half": 0.5, "sp_zero": 0}
     for name in ("plain", "salt", "key", *projected, "plain_again"):
-        model = "coder393-sp" if name in projected else "coder393"
+        model = SP if name in projected else BASE
         params = dict(model=model, scale=projected.get(name, 0), spec="off")
         first = one(name, **params)
         require(first["timing"]["cache_n"] == 0, "Cache namespace leaked")
@@ -375,7 +376,7 @@ def step_scores(record, *, require_full=False):
             and all(type(case[k]) is int for k in counts),
             "Invalid target score metadata",
         )
-        alias = "coder393-sp" if name in ("sp", "sp_zero") else "coder393"
+        alias = SP if name in ("sp", "sp_zero") else BASE
         require(case["model"] == alias and case["scale"] == int(name == "sp"), "Wrong alias or scale")
         n = case["prompt"]
         require(n > 0 and (prefix is None or n == prefix) and case["width"] == width, "Wrong boundary")

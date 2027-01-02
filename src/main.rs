@@ -118,7 +118,7 @@ struct Run {
     interactive: bool,
     #[arg(long)]
     raw: bool,
-    #[arg(long, default_value = "coder393", value_parser = clap::builder::PossibleValuesParser::new(
+    #[arg(long, default_value = MODELS[0], value_parser = clap::builder::PossibleValuesParser::new(
         kotowari::configured_models().unwrap_or(&MODELS).iter().copied()
     ))]
     alias: String,

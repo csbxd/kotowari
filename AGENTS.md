@@ -33,7 +33,7 @@
 
 ### 5. 支持两版模型及其 SP 变体
 
-- 默认提供 `coder393` 和 `coder393-sp`。启用双向差分时同时提供 `glimmer` 和 `glimmer-sp`。
+- 默认提供 `muse-glimmer-1.5-coder393` 和 `muse-glimmer-1.5-coder393-sp`。启用双向差分时同时提供 `muse-glimmer-1.5` 和 `muse-glimmer-1.5-sp`。
 - 共用一份模型权重和显存池，严格隔离不同变体的 KV 缓存。
 - SP 仅增加必要的方向投影，投影完成后恢复原始数据类型。
 - 关闭 SP 时，普通模型的计算行为完全不受影响。

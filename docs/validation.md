@@ -24,7 +24,7 @@
 export KOTOWARI_MODEL_DIR="${KOTOWARI_MODEL_DIR:-$HOME/models/coder393/BF16}"
 cargo test --locked --lib -- --include-ignored \
   --skip slot::gpu::acceptance --skip slot::step_scores::committed
-echo '{"model":"coder393","messages":[{"role":"user","content":"你好"}],"reasoning_effort":"low"}' |
+echo '{"model":"muse-glimmer-1.5-coder393","messages":[{"role":"user","content":"你好"}],"reasoning_effort":"low"}' |
   cargo run --locked -- render --date 2026-01-01
 ```
 
@@ -147,6 +147,12 @@ refenv/bin/python -m checks.validate_api > validation/aliases.jsonl
 refenv/bin/python -m checks.validate_live --full > validation/live.jsonl
 ```
 
-[协议用例](../checks/harness.py)检查流式与非流式结果、工具调用、图像和视频、显式错误、客户取消、队列、缓存用量及 OpenCode 与 Codex 的请求形状。实际 OpenCode 可用 `KOTOWARI_PROVIDER` 指定已有提供商后运行 `refenv/bin/python -m checks.validate_opencode`。客户端探针与算子重放是两套独立的验收。
+[协议用例](../checks/harness.py)检查流式与非流式结果、工具调用、图像和视频、显式错误、客户取消、队列、缓存用量及 OpenCode 与 Codex 的请求形状。客户端探针与算子重放是两套独立的验收。
+
+要通过 OpenCode 实测，先按[服务指南](service.md#选择主权重)配置模型，再用 `KOTOWARI_PROVIDER` 指定已有的提供商 ID。以下命令对两个版本分别运行普通模型的文本测试和 SP 变体的截图测试。只提供 Coder393 时，省略 `KOTOWARI_TEST_DUAL=1`。
+
+```bash
+KOTOWARI_PROVIDER=kotowari KOTOWARI_TEST_DUAL=1 refenv/bin/python -m checks.validate_opencode
+```
 
 旧客户选择 `n_probs` 时返回逐 token 的 `content` 对象。原生文本续写的 `logprobs` 则使用并列数组。别名测试比较全可见样本的两种分数，另测同时到来的两种模型请求、流式工具回放和客户端中断。完整服务测试开启 `--full` 后会发起长图文请求和 1,048,536 个提示位置的冷、热检索。客户端首字时间从开始发送请求算到第一段非空文本，不把保活注释或空帧算作生成。显存采样在独立的视觉阶段进行。

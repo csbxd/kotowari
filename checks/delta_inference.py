@@ -15,8 +15,12 @@ import subprocess
 import time
 from pathlib import Path
 
+if __package__:
+    from .model_ids import MODELS
+else:
+    from model_ids import MODELS
+
 VOCAB, STEPS = 202048, 8
-MODELS = ("coder393", "coder393-sp", "glimmer", "glimmer-sp")
 # Each model runs both immediately after a weight change and after a change of SP alone.
 ORDERS = {"coder": (0, 1), "official": (2, 3), "dual": (2, 3, 0, 1, 3, 2, 1, 0)}
 STOP = (200001, 200008)

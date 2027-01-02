@@ -10,6 +10,7 @@ import numpy as np
 
 from checks import audit, metrics
 from checks.compare_traces import VOCAB
+from checks.model_ids import BASE, SP
 
 
 def score_fixture():
@@ -37,7 +38,7 @@ def score_fixture():
         cases.append(
             dict(
                 case=name,
-                model="coder393-sp" if name in ("sp", "sp_zero") else "coder393",
+                model=SP if name in ("sp", "sp_zero") else BASE,
                 scale=int(name == "sp"),
                 prompt=prompt,
                 width=width,
@@ -70,7 +71,7 @@ def slot_fixture():
             )
         )
 
-    for model in ("coder393", "coder393-sp"):
+    for model in (BASE, SP):
         for name in ("seed", "append", "edit", "repeat", "append_cold", "edit_cold"):
             cached = {"append": 4096, "edit": 4096, "repeat": 5000}.get(name, 0)
             add("turn_" + name, cached=cached, model=model)
@@ -82,7 +83,7 @@ def slot_fixture():
                 tokens=0,
                 spec="off",
                 cached=5000 if suffix else 0,
-                model="coder393-sp" if name.startswith("sp") else "coder393",
+                model=SP if name.startswith("sp") else BASE,
                 scale={"sp": 1, "sp_half": 0.5}.get(name, 0),
             )
     for name in ("greedy", "filters", "penalties", "unbounded_k", "single"):

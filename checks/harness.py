@@ -34,8 +34,8 @@ from .harness_wire import (
     nonempty,
     parse,
 )
+from .model_ids import BASE, OFFICIAL, SP
 
-BASE, SP = "coder393", "coder393-sp"
 CAP = 1_048_576
 DEFAULT = {"model": BASE, "seed": 393, "temperature": 0, "spec": "off"}
 SENTINEL = "private_synthetic_89317"
@@ -321,7 +321,7 @@ class Suite:
         models = api("/v1/models")
         expected = [BASE, SP]
         if os.getenv("KOTOWARI_TEST_DUAL") == "1":
-            expected.extend(["glimmer", "glimmer-sp"])
+            expected.extend(OFFICIAL)
         check(
             models["object"] == "list" and [m["id"] for m in models["data"]] == expected,
             "wrong model aliases",

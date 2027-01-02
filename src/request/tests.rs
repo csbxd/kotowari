@@ -31,7 +31,7 @@ fn defaults_and_aliases_do_not_assign_an_early_output_limit() {
     assert_eq!(default.cache_key, "");
 
     let custom = chat(json!({
-        "model":"coder393-sp","spec":"off","max_tokens":32,"max_completion_tokens":512,
+        "model":MODELS[1],"spec":"off","max_tokens":32,"max_completion_tokens":512,
         "n":1,"temperature":0,"top_p":1,"top_k":VOCAB,"min_p":0,"presence_penalty":2,
         "frequency_penalty":-2,"seed":u64::MAX,"cache_prompt":false,"stop":" 🌐\n "
     }))
@@ -88,7 +88,7 @@ fn validates_sampling_ranges_types_and_behavior_changing_options() {
     assert!(normalize(json!({"prompt":"x"}), false, "unknown").is_err());
     for bad in [
         json!({"model":null}),
-        json!({"model":"coder393-SP"}),
+        json!({"model":"muse-glimmer-1.5-coder393-SP"}),
         json!({"spec":"lookup"}),
         json!({"n":2}),
         json!({"n":1.0}),
@@ -276,7 +276,7 @@ fn wire_parser_preserves_numbers_and_order_and_rejects_duplicate_decoded_keys() 
         source
     );
     for text in [
-        r#"{"model":"coder393","model":"coder393-sp"}"#,
+        r#"{"model":"a","model":"b"}"#,
         r#"{"nested":[{"file":"private","\u0066ile":"next"}]}"#,
         r#"{"params":{"properties":{"k":null,"k":true}}}"#,
     ] {

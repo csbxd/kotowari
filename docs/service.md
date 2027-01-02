@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 
 key = (Path.home() / ".config/kotowari/client.key").read_text().strip()
 body = {
-    "model": "coder393",
+    "model": "muse-glimmer-1.5-coder393",
     "messages": [{"role": "user", "content": "用一句话解释二分查找。"}],
     "reasoning_effort": "low",
     "temperature": 0,
@@ -95,16 +95,20 @@ print(reply["choices"][0]["message"]["content"])
 
 ## 选择主权重
 
-`KOTOWARI_MODEL_DIR` 始终指向已核验的 Coder393 BF16 目录。在启动前配置差分文件的绝对路径 `KOTOWARI_DELTA_FILE` 和对应的 64 位十六进制摘要 `KOTOWARI_DELTA_SHA256`。两项均省略时维持原有的两个别名。只提供一项、摘要不匹配或工作进程不支持差分时启动失败。见[双版本准备与验证](weight-delta.md)。
+`KOTOWARI_MODEL_DIR` 始终指向已核验的 Coder393 BF16 目录。在启动前配置差分文件的绝对路径 `KOTOWARI_DELTA_FILE` 和对应的 64 位十六进制摘要 `KOTOWARI_DELTA_SHA256`。两项均省略时只提供两个 Coder393 别名。只提供一项、摘要不匹配或工作进程不支持差分时启动失败。见[双版本准备与验证](weight-delta.md)。
+
+请求的 `model` 字段和 CLI 的 `--alias` 都使用下表中的完整名称。服务不再接受旧短名。
 
 | API 或 CLI 别名 | 权重 | SP |
 |---|---|---|
-| `coder393`（默认） | Coder393 | 关闭 |
-| `coder393-sp` | Coder393 | 开启 |
-| `glimmer` | 官方 | 关闭 |
-| `glimmer-sp` | 官方 | 开启 |
+| `muse-glimmer-1.5-coder393`（默认） | Coder393 | 关闭 |
+| `muse-glimmer-1.5-coder393-sp` | Coder393 | 开启 |
+| `muse-glimmer-1.5` | 官方 | 关闭 |
+| `muse-glimmer-1.5-sp` | 官方 | 开启 |
 
-省略 `top_k` 时，`glimmer` 和 `glimmer-sp` 使用官方默认值 64，`coder393` 和 `coder393-sp` 保持原有的 20。显式提供的值优先，0 表示不按候选数量截断。温度为 0 时采用贪心解码。
+升级时同步更新客户端的模型 ID 和默认模型。例如，若 OpenCode 的提供商 ID 为 `kotowari`，则将模型配置的键和 `modelID` 都设为表中的对应名称，默认模型写作 `kotowari/muse-glimmer-1.5-coder393`。
+
+省略 `top_k` 时，官方版及其 SP 变体使用 64，Coder393 及其 SP 变体使用 20。显式提供的值优先，0 表示不按候选数量截断。温度为 0 时采用贪心解码。
 
 四个别名按单槽顺序执行。同一权重下开关 SP 不转换权重。不同主权重间的切换先等待已提交的工作结束，再原地转换两个分片。切换后旧前缀失效，长对话需要重新预填充。可以按主权重集中处理同类请求以减少切换。
 

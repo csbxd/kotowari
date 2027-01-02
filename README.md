@@ -2,7 +2,7 @@
 
 双 RTX 4080 SUPER（每卡 32 GB）的 [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) 与 [Coder393-EfficientThink](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) 推理引擎。**Rust 主机 + CUDA 工作进程**。模型准备、图像预处理、对话模板、采样和 HTTP 服务均可在没有 Python 的机器上运行。
 
-- 默认提供 `coder393` 和 `coder393-sp`。启用[主存差分](docs/weight-delta.md)后增加 `glimmer` 和 `glimmer-sp`。四个别名共用一套 GPU 权重空间、视觉塔、DFlash-2 和 KV 池。切换权重时清空不兼容的前缀。
+- 默认提供 `muse-glimmer-1.5-coder393` 和 `muse-glimmer-1.5-coder393-sp`。启用[主存差分](docs/weight-delta.md)后增加 `muse-glimmer-1.5` 和 `muse-glimmer-1.5-sp`。四个别名共用一套 GPU 权重空间、视觉塔、DFlash-2 和 KV 池。切换权重时清空不兼容的前缀。
 - 总预算 **1,048,576 tokens**，含图像、提示和生成。39 层使用 2,048 滑窗，13 层全局注意力覆盖整个提示。
 - 50 层 BF16 视觉塔按层从锁页主存传入已有工作区。支持 PNG、JPEG、WebP 内联截图、多图消息和按帧输入的视频。
 - 兼容 OpenAI Chat Completions、Completions 和无状态 Responses 的常用请求。支持工具调用、流式输出、推理通道、DFlash-2 和多轮前缀复用。
@@ -50,7 +50,7 @@ ldd build/kotowari | grep libcublas
 
 ## 可选的双权重切换
 
-在 Coder393 基础上，按[离线生成与双向验证](docs/weight-delta.md)准备差分文件。配置 `KOTOWARI_DELTA_FILE` 和 `KOTOWARI_DELTA_SHA256` 后重启即可通过请求中的 `model` 选择官方版。主存常驻一份差分，切换按请求串行执行。默认模型仍为 `coder393`。官方系列默认 `top_k=64`，Coder393 系列保持 `top_k=20`。仓库不发布差分文件。
+在 Coder393 基础上，按[离线生成与双向验证](docs/weight-delta.md)准备差分文件。配置 `KOTOWARI_DELTA_FILE` 和 `KOTOWARI_DELTA_SHA256` 后重启即可通过请求中的 `model` 选择官方版。主存常驻一份差分，切换按请求串行执行。默认模型仍为 `muse-glimmer-1.5-coder393`。官方系列默认 `top_k=64`，Coder393 系列保持 `top_k=20`。仓库不发布差分文件。
 
 ## 运行
 
@@ -59,7 +59,7 @@ ldd build/kotowari | grep libcublas
 ```bash
 ./run.sh --effort low --max-new 256 '用一句话解释二分查找。'
 ./run.sh --raw --spec off --max-new 128 'def binary_search(arr, target):'
-./run.sh --alias coder393-sp --interactive
+./run.sh --alias muse-glimmer-1.5-coder393-sp --interactive
 ```
 
 如需 HTTP 服务，先将凭据放到 `~/.config/kotowari/api.key`。可以使用下列命令新建一个未使用过的密钥文件，已有文件不会被覆盖。

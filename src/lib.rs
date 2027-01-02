@@ -8,9 +8,14 @@ use std::{
 pub const CAP: usize = 1_048_576;
 pub const VOCAB: usize = 202_048;
 // Array positions are the worker's "begin" variant IDs. Bit 0 selects SP,
-// bit 1 the official weights. Keep the default and the two existing IDs stable.
-pub const MODELS: [&str; 2] = ["coder393", "coder393-sp"];
-const DUAL_MODELS: [&str; 4] = [MODELS[0], MODELS[1], "glimmer", "glimmer-sp"];
+// bit 1 the official weights. The first entry is the default for both API and CLI.
+pub const MODELS: [&str; 2] = ["muse-glimmer-1.5-coder393", "muse-glimmer-1.5-coder393-sp"];
+const DUAL_MODELS: [&str; 4] = [
+    MODELS[0],
+    MODELS[1],
+    "muse-glimmer-1.5",
+    "muse-glimmer-1.5-sp",
+];
 
 pub type ModelIds = &'static [&'static str];
 
