@@ -37,6 +37,19 @@ struct Media {
 vector<Media> media;
 bool record_features;
 float control;
+namespace delta {
+// Test only the RPC boundary. Real weight equality is checked by the GPU audit.
+struct {
+    bool dual = false, official = false;
+    bool enabled() const { return dual; }
+} patch;
+vector<bool> switches;
+void select_model(bool official) {
+    REQ(patch.enabled() && official != patch.official);
+    switches.push_back(official);
+    patch.official = official;
+}
+} // namespace delta
 namespace vision {
 void load() {}
 vector<uint16_t> encode(int h, int w, int packed) {
@@ -130,6 +143,33 @@ void sampler_tests() {
     penalties("0 1.5", {7, V, 7, V + 1});
     penalties("-1 1.5", {7, 7, V, V});
     penalties("2 -0.75", {7, V, 7, 7});
+}
+
+void begin_test() {
+    // The same synthetic first row and seed must produce the same draw on every
+    // begin, even after switching families. The first token is penalized on
+    // the second sample, which checks that the following begin clears counts.
+    clear_row(0);
+    g[0].cpu[0] = g[1].cpu[0] = 0;
+    const int first = mt19937_64(393)() >> 63 ? V : 0;
+    ostringstream commands, replies;
+    delta::patch.dual = true;
+    replies << "ready delta1\n";
+    for (auto request : {"0 0", "1 0.5", "2 0", "3 0", "3 2", "1 0", "3 1", "0 0"}) {
+        commands << "begin " << request << " 1 1 2 1 1 0 393 0\nfirst\nfirst\n";
+        replies << "ok\nok " << first << "\nok " << V - first << '\n';
+    }
+    istringstream input(commands.str());
+    ostringstream output;
+    auto in = cin.rdbuf(input.rdbuf());
+    auto out = cout.rdbuf(output.rdbuf());
+    REQ(worker() == 0);
+    cin.rdbuf(in);
+    cout.rdbuf(out);
+    REQ(output.str() == replies.str());
+    REQ(delta::switches == vector<bool>({true, false, true, false}));
+    REQ(!delta::patch.official && control == 0);
+    delta::patch.dual = false;
 }
 
 // Feed scripted causal rows to the production RPC. Expected tokens are known
@@ -260,6 +300,7 @@ void features_test() {
 
 int main() {
     sampler_tests();
+    begin_test();
     features_test();
     for (int block_width : {1, 8, 16}) {
         rpc_test(0, 200001, block_width);

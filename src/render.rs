@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, ser::Formatter};
 use tokenizers::Tokenizer;
 
-use crate::{CAP, ImageInput, MODELS, Normalized, Prepared, Prompt, VOCAB, media, request};
+use crate::{CAP, ImageInput, ModelIds, Normalized, Prepared, Prompt, VOCAB, media, request};
 
 const BOS: &str = "<|begin_of_text|>";
 const PATCH: u32 = 200092;
@@ -21,6 +21,7 @@ const FRAME_SEPARATOR: u32 = 200087;
 const VIDEO: u32 = 200091;
 
 pub struct Renderer {
+    pub(crate) models: ModelIds,
     pub tok: Arc<Tokenizer>,
     env: Environment<'static>,
 }
@@ -165,6 +166,7 @@ fn expand_media(raw: &[u32], images: &mut [ImageInput], tok: &Tokenizer) -> Resu
 
 impl Renderer {
     pub fn new(model: &Path) -> Result<Self> {
+        let models = crate::configured_models()?;
         let tok = Tokenizer::from_file(model.join("tokenizer.json"))
             .map_err(|_| anyhow!("cannot load tokenizer.json"))?;
         ensure!(
@@ -184,6 +186,7 @@ impl Renderer {
         let env = environment(&fs::read_to_string(model.join("chat_template.jinja"))?)?;
         Ok(Self {
             tok: Arc::new(tok),
+            models,
             env,
         })
     }
@@ -200,6 +203,7 @@ impl Renderer {
     pub(crate) fn for_test(tok: Tokenizer, template: &str) -> Result<Self> {
         Ok(Self {
             tok: Arc::new(tok),
+            models: &crate::MODELS,
             env: environment(template)?,
         })
     }
@@ -242,11 +246,12 @@ impl Renderer {
 
     pub fn prepare(&self, body: Value, chat: bool, scale: f32, spec: &str) -> Result<Prepared> {
         let Normalized {
+            model_id,
             mut body,
             schemas,
             forced,
             cache_key,
-        } = request::normalize(body, chat, spec)?;
+        } = request::normalize_for(body, chat, spec, self.models)?;
         let (ids, images) = if chat {
             self.chat(&body)?
         } else {
@@ -279,11 +284,7 @@ impl Renderer {
                     .to_vec())
             })
             .collect::<Result<_>>()?;
-        let variant = if body["model"] == MODELS[1] {
-            (1, scale)
-        } else {
-            (0, 0.0)
-        };
+        let variant = (model_id, if model_id & 1 == 1 { scale } else { 0.0 });
         let prompt = Prompt {
             ids,
             images,
@@ -302,6 +303,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MODELS;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::json;
     use sha2::{Digest, Sha256};

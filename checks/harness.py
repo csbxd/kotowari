@@ -17,6 +17,7 @@ import argparse
 import base64
 import io
 import json
+import os
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -318,8 +319,11 @@ class Suite:
         check(api("/health", auth=False) == {"status": "ok"}, "not ready")
         check(api("/props")["default_generation_settings"]["n_ctx"] == CAP, "wrong context length")
         models = api("/v1/models")
+        expected = [BASE, SP]
+        if os.getenv("KOTOWARI_TEST_DUAL") == "1":
+            expected.extend(["glimmer", "glimmer-sp"])
         check(
-            models["object"] == "list" and [m["id"] for m in models["data"]] == [BASE, SP],
+            models["object"] == "list" and [m["id"] for m in models["data"]] == expected,
             "wrong model aliases",
         )
         for model in models["data"]:

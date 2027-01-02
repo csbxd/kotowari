@@ -183,7 +183,7 @@ impl Prefix {
             "invalid prompt tokens"
         );
         ensure!(
-            matches!(variant, (0, 0.0) | (1, 0.0..=2.0)),
+            matches!(variant, (0 | 2, 0.0) | (1 | 3, 0.0..=2.0)),
             "invalid model variant"
         );
         let mut end = 0;
@@ -349,7 +349,7 @@ struct Worker {
 }
 
 impl Worker {
-    async fn launch(binary: &Path, chunk: usize) -> Result<Self> {
+    async fn launch(binary: &Path, chunk: usize, dual: bool) -> Result<Self> {
         let mut command = Command::new(binary);
         #[cfg(test)]
         if binary.file_name().is_some_and(|s| s == "mock-worker.sh") {
@@ -376,9 +376,11 @@ impl Worker {
             #[cfg(test)]
             score_blocks: None,
         };
+        // Do not advertise the extra aliases with an old worker or a missing delta.
+        let ready = if dual { "ready delta1" } else { "ready" };
         ensure!(
-            timeout(RPC_TIMEOUT, worker.line()).await?? == "ready",
-            "worker failed to start"
+            timeout(RPC_TIMEOUT, worker.line()).await?? == ready,
+            "expected worker startup response {ready:?}"
         );
         worker.synced = true;
         Ok(worker)
@@ -445,7 +447,9 @@ impl Worker {
             variant.1,
             number("temperature", 1.),
             number("top_p", 0.95),
-            params["top_k"].as_u64().unwrap_or(20),
+            params["top_k"]
+                .as_u64()
+                .unwrap_or(if variant.0 >= 2 { 64 } else { 20 }),
             number("min_p", 0.),
             number("presence_penalty", 0.),
             number("frequency_penalty", 0.)
@@ -614,6 +618,7 @@ fn samples(reply: &str, k: usize, limit: usize) -> Result<Vec<Token>> {
 }
 
 pub struct Slot {
+    models: crate::ModelIds,
     worker: Worker,
     chunk: usize,
     width: usize,
@@ -630,9 +635,11 @@ impl Slot {
                 && (0.0..=2.0).contains(&scale),
             "invalid worker settings"
         );
-        let mut worker = Worker::launch(binary, chunk).await?;
+        let models = crate::configured_models()?;
+        let mut worker = Worker::launch(binary, chunk, models.len() > crate::MODELS.len()).await?;
         worker.self_test(scale, width).await?;
         Ok(Self {
+            models,
             worker,
             chunk,
             width,
@@ -664,6 +671,10 @@ impl Slot {
         let cache = params["cache_prompt"].as_bool().unwrap_or(true);
         let (mut prefix, images) =
             Prefix::new(prompt, params.get("messages").is_some(), self.chunk)?;
+        ensure!(
+            (prefix.variant.0 as usize) < self.models.len(),
+            "model unavailable"
+        );
         let n = prefix.ids.len();
         let mut staged = None;
         let shared = if let Some(old) = self.prefix.as_ref().filter(|_| cache) {
@@ -883,7 +894,11 @@ mod tests {
         let (mut pos, mut count, mut k) = (0usize, 0, 0usize);
         let (mut state, mut logits) = (0u32, false);
         let mut variant = String::new();
-        writeln!(output, "ready")?;
+        if std::env::var_os("KOTOWARI_DELTA_FILE").is_some() {
+            writeln!(output, "ready delta1")?;
+        } else {
+            writeln!(output, "ready")?;
+        }
         loop {
             let mut line = String::new();
             if input.read_line(&mut line)? == 0 {
@@ -1077,6 +1092,57 @@ mod tests {
             _ = std::future::ready(()) => (),
         }
         assert!(!slot.is_alive());
+        slot.close().await
+    }
+
+    #[tokio::test]
+    async fn delta_handshake_and_variant_cache_isolation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = mock_worker(dir.path(), &[])?;
+        let dual = std::env::var_os("KOTOWARI_DELTA_FILE").is_some();
+        assert!(Worker::launch(&exe, 4096, !dual).await.is_err());
+        let mut slot = Slot::start(&exe, 4096, 8, 1.).await?;
+        let mut p = prompt(129);
+        let params = json!({});
+        slot.models = &crate::MODELS;
+        p.variant = (2, 0.);
+        assert!(slot.prefill(p.clone(), &params, &|| false).await.is_err());
+
+        slot.models = &crate::DUAL_MODELS;
+        for variant in [(0, 0.), (2, 0.), (3, 0.), (3, 1.), (1, 1.), (0, 0.)] {
+            p.variant = variant;
+            assert_eq!(
+                slot.prefill(p.clone(), &params, &|| false).await?.cache_n,
+                0
+            );
+            assert_eq!(
+                slot.prefill(p.clone(), &params, &|| false).await?.cache_n,
+                129
+            );
+        }
+        p.variant = (2, 0.);
+        for k in [0, 11] {
+            slot.prefill(p.clone(), &json!({"top_k": k}), &|| false)
+                .await?;
+        }
+        let log = fs::read_to_string(dir.path().join("commands"))?;
+        for expected in [
+            "begin 0 0 1 0.95 20 ",
+            "begin 1 1 1 0.95 20 ",
+            "begin 2 0 1 0.95 64 ",
+            "begin 3 1 1 0.95 64 ",
+            "begin 2 0 1 0.95 0 ",
+            "begin 2 0 1 0.95 11 ",
+        ] {
+            assert!(
+                log.contains(expected),
+                "missing sampler settings: {expected}"
+            );
+        }
+        for invalid in [(2, 1.), (3, 3.), (4, 0.)] {
+            p.variant = invalid;
+            assert!(slot.prefill(p.clone(), &params, &|| false).await.is_err());
+        }
         slot.close().await
     }
 

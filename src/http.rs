@@ -36,7 +36,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use uuid::Uuid;
 
 use crate::{
-    CAP, Config, MODELS, Prepared,
+    CAP, Config, ModelIds, Prepared,
     channels::Channels,
     render::Renderer,
     responses::{self, Responses},
@@ -80,6 +80,7 @@ fn unavailable() -> Response {
 }
 
 struct Api {
+    models: ModelIds,
     key: [u8; 32],
     jobs: mpsc::Sender<Job>,
     admission: Arc<Semaphore>,
@@ -104,10 +105,11 @@ struct Job {
 }
 
 impl Api {
-    fn new(key: [u8; 32]) -> (Arc<Self>, mpsc::Receiver<Job>) {
+    fn new(key: [u8; 32], models: ModelIds) -> (Arc<Self>, mpsc::Receiver<Job>) {
         let (jobs, rx) = mpsc::channel(1);
         (
             Arc::new(Self {
+                models,
                 key,
                 jobs,
                 admission: Arc::new(Semaphore::new(MAX_REQUESTS)),
@@ -180,10 +182,10 @@ async fn status(State(api): State<Arc<Api>>, req: Request) -> Response {
             json!([{"id":0, "is_processing":busy, "queued":queued}])
         }
         "/props" => json!({"default_generation_settings":{"n_ctx":CAP}}),
-        "/v1/models" => json!({"object":"list","data":MODELS.map(model)}),
+        "/v1/models" => json!({"object":"list","data":api.models.iter().copied().map(model).collect::<Vec<_>>()}),
         path => {
             let name = path.rsplit('/').next().unwrap_or_default();
-            if !MODELS.contains(&name) {
+            if !api.models.contains(&name) {
                 return unknown_model();
             }
             model(name)
@@ -518,7 +520,9 @@ fn prepare(
         }
     })?;
     if let Some(model) = body.get("model")
-        && !model.as_str().is_some_and(|id| MODELS.contains(&id))
+        && !model
+            .as_str()
+            .is_some_and(|id| renderer.models.contains(&id))
     {
         return Err(unknown_model());
     }
@@ -791,9 +795,10 @@ pub async fn serve(config: Config) -> Result<()> {
         !key.is_empty() && key.iter().all(u8::is_ascii_graphic),
         "Invalid API key file"
     );
-    let (api, jobs) = Api::new(Sha256::digest(key).into());
+    let digest = Sha256::digest(key).into();
     drop(credential);
     let renderer = Arc::new(Renderer::new(&config.model)?);
+    let (api, jobs) = Api::new(digest, renderer.models);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut slot = Slot::start(&config.binary, config.chunk, config.width, config.scale).await?;
     let listener = match TcpListener::bind((config.host.as_str(), config.port)).await {

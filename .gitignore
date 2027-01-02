@@ -43,3 +43,6 @@ __pycache__/
 
 # Rust host and service
 /target/
+*.delta
+*.delta.sha256
+*.delta.tmp.*

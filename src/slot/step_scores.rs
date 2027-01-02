@@ -111,6 +111,21 @@ fn late_commit(prompt: usize, emitted: usize, boundary: usize, rows: usize) -> b
     prompt + emitted > start + 16 && rows > 1
 }
 
+fn full_prompt() -> Result<Vec<u32>> {
+    let bytes = std::fs::read(format!("tests/{}.bin", CAP - BUDGET))
+        .context("Generate the full-context fixture with checks.needles first")?;
+    ensure!(
+        bytes.len() == 4 * (CAP - BUDGET),
+        "wrong full prompt length"
+    );
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .collect())
+}
+
 async fn exercise(slot: &mut Slot, renderer: &Renderer) -> Result<Vec<Value>> {
     // Use valid raw token prompts at exact lengths. The cut before each
     // multiple of 64 forces a three-row first verification, then a new block.
@@ -152,18 +167,7 @@ async fn exercise(slot: &mut Slot, renderer: &Renderer) -> Result<Vec<Value>> {
             body["presence_penalty"] = 0.2.into();
             body["frequency_penalty"] = (-0.1).into();
         } else if boundary == CAP {
-            let bytes = std::fs::read(format!("tests/{}.bin", CAP - BUDGET))
-                .context("Generate the full-context fixture with checks.needles first")?;
-            ensure!(
-                bytes.len() == 4 * (CAP - BUDGET),
-                "wrong full prompt length"
-            );
-            let mut long: Vec<_> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| u32::from_le_bytes(b))
-                .collect();
+            let mut long = full_prompt()?;
             if case == "million" {
                 long[CAP - BUDGET - 4096..].copy_from_slice(&ids[4096..8192]);
             }
@@ -317,5 +321,128 @@ fn detects_unsampled_bit_change_and_missing_rows() -> Result<()> {
     draft.blocks[2].1[..4].fill(0);
     draft.blocks[2].1.truncate(BYTES);
     assert!(draft.check(n, 8).is_err());
+    Ok(())
+}
+
+// Cold prefill on every alias change, then exact replay from a full hit.
+// Keep the complete sampled score bytes to check repeated weight swaps.
+async fn delta_scores(slot: &mut Slot, renderer: &Renderer, vision: bool) -> Result<Vec<Value>> {
+    let mut body = json!({"seed":393,"temperature":0,"max_tokens":BUDGET,"cache_prompt":true});
+    if vision {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(84, 56).write_to(&mut png, image::ImageFormat::Png)?;
+        let url = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(png.into_inner())
+        );
+        body["messages"] = json!([{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":url}},
+            {"type":"text","text":"Describe this image in one sentence."}
+        ]}]);
+        body["reasoning_effort"] = "low".into();
+    } else {
+        let code: String = (0..640).map(|i| format!("values[{i}] = {i}\n")).collect();
+        let ids = renderer
+            .prepare(json!({"prompt":code}), false, 1., "off")?
+            .prompt
+            .ids;
+        ensure!(ids.len() >= 2045, "unexpected tokenizer");
+        body["prompt"] = json!(&ids[..2045]);
+    }
+    let mut cases = Vec::new();
+    let mut references: [Option<Trace>; 4] = [None, None, None, None];
+    for (index, scale) in [
+        (0, 0.),
+        (1, 1.),
+        (2, 0.),
+        (3, 1.),
+        (1, 0.),
+        (3, 0.),
+        (1, 1.),
+        (3, 1.),
+        (2, 0.),
+        (0, 0.),
+    ] {
+        let model = crate::DUAL_MODELS[index];
+        body["model"] = model.into();
+        let p = renderer.prepare(body.clone(), vision, scale, "off")?;
+        ensure!(p.prompt.variant == (index as u8, scale), "wrong variant");
+        let n = p.prompt.ids.len();
+        let (serial, cold) = capture(slot, &p, "off").await?;
+        let (draft, hit) = capture(slot, &p, "dflash").await?;
+        ensure!(cold == 0 && hit == n, "{model} invalid cache reuse");
+        serial.matches(&draft, n).context(model)?;
+        cases.push(
+            json!({"model":model, "scale":scale, "prompt":n, "serial_cached":cold,
+            "draft_cached":hit, "rows":serial.ids.len(), "scores_sha256":serial.scores_sha256(),
+            "blocks":draft.blocks.len()}),
+        );
+        // Zero SP strength must match the unprojected model of the same family.
+        let key = if scale == 0. { index & !1 } else { index };
+        if let Some(old) = &references[key] {
+            old.matches(&serial, n).context(model)?;
+        } else {
+            for old in references.iter().flatten() {
+                ensure!(
+                    old.rows().next() != serial.rows().next(),
+                    "{model} inactive switch"
+                );
+            }
+            references[key] = Some(serial);
+        }
+    }
+    Ok(cases)
+}
+
+#[tokio::test]
+#[ignore = "requires exclusive GPUs, both delta variables and KOTOWARI_RUN_GPU_TESTS=1"]
+async fn committed_delta() -> Result<()> {
+    ensure!(
+        std::env::var("KOTOWARI_RUN_GPU_TESTS").as_deref() == Ok("1"),
+        "missing GPU test opt-in"
+    );
+    let (renderer, binary, chunk) = gpu::settings()?;
+    ensure!(
+        renderer.models == crate::DUAL_MODELS,
+        "missing delta configuration"
+    );
+    let mut slot = Slot::start(&binary, chunk, 8, 1.).await?;
+    let text = delta_scores(&mut slot, &renderer, false).await?;
+    let vision = delta_scores(&mut slot, &renderer, true).await?;
+    let mut full = Value::Null;
+    if std::env::var("KOTOWARI_FULL_SCORES").as_deref() == Ok("1") {
+        // The last vision case leaves Coder393 active. Switch to the official
+        // checkpoint for a cold full-context retrieval, then resume at the end.
+        let model = crate::DUAL_MODELS[2];
+        let body = json!({"model":model, "prompt":full_prompt()?, "max_tokens":BUDGET,
+                          "temperature":0, "cache_prompt":true});
+        let p = renderer.prepare(body, false, 1., "off")?;
+        let n = p.prompt.ids.len();
+        ensure!(n + BUDGET == CAP, "truncated full prompt");
+        let (serial, cold) = capture(&mut slot, &p, "off").await?;
+        let (draft, hit) = capture(&mut slot, &p, "dflash").await?;
+        ensure!(cold == 0 && hit == n, "wrong full-context cache hit");
+        serial.matches(&draft, n)?;
+        let text = renderer
+            .tok
+            .decode(&serial.ids, false)
+            .map_err(|_| anyhow::anyhow!("decode"))?;
+        ensure!(
+            ["PINE-7429", "LIME-5631", "RUBY-2087"]
+                .iter()
+                .all(|s| text.contains(s)),
+            "full-context retrieval failed"
+        );
+        full = json!({"model":model, "prompt":n, "serial_cached":cold, "draft_cached":hit,
+                     "rows":serial.ids.len(), "scores_sha256":serial.scores_sha256(), "retrieved":3});
+    }
+    slot.close().await?;
+    println!(
+        "\n{}",
+        json!({"test":"delta_scores", "passed":true, "vocab":VOCAB, "chunk":chunk,
+            "delta_sha256":std::env::var("KOTOWARI_DELTA_SHA256")?,
+            "text":text,"vision":vision,"full":full})
+    );
     Ok(())
 }

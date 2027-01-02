@@ -268,7 +268,7 @@ def verify_sources():
     )
     reviewed(
         "cold tiles, prefix identity and branch selection",
-        "299a3ca7c9355d9873a242efcadd0c2c9ad4a3345ea60603bc0c7678f10a4c3e",
+        "d4af8bfc2568599691f27cfe60ef6455c319daf65aeaaeb348821466c5bf72de",
         fragment(slot, "fn new(ids:", "struct Worker"),
         fragment(slot, "async fn vision(", "\n    }"),
         slot_prefill,
@@ -286,9 +286,17 @@ def verify_sources():
         long_kernel,
         prefill,
     )
+    # A change of weight family is allowed at begin only with zero
+    # checkpoints. The conversion borrows the input and scratch buffers
+    # after both streams drain. No old KV prefix or cached score remains eligible.
+    reviewed(
+        "weight switch at begin",
+        "34b623018e543246d0a08fd1d96251d76e4cc84f23a5b354d3f2273a351281cc",
+        (CUDA / "delta.cuh").read_text(),
+    )
     reviewed(
         "window snapshots, replay, worker",
-        "6c002baba1bceb4c453473ce587662f6aa4158f1619422d26a18166394ab0df7",
+        "bd8af20a56b10636af27fb480ec8e833f6efcbb02be3e57b4f21438f4157aab2",
         fragment(engine, "void transfer_window(", '#include "vision.cuh"'),
         fragment(engine, "bool branch =", "vector<int> ids(n);"),
         fragment(engine, "int t = min<long>(", "if (top.size())"),

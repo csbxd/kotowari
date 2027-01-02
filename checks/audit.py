@@ -8,6 +8,7 @@ import argparse
 import json
 from pathlib import Path
 
+from .checkpoint_pair import OFFICIAL_LIST, OFFICIAL_REV, pinned_list
 from .compare_traces import VOCAB, require, unique
 from .native_text_coverage import check_digest, run as coverage
 
@@ -20,6 +21,13 @@ def read(path):
 
 
 def model(record):
+    if record["revision"] == OFFICIAL_REV:
+        require(
+            record["verified"] is True and record["manifest_sha256"] == OFFICIAL_LIST
+            and record["files"] == 19 and record["bytes"] == 59_581_798_762,
+            "Wrong or incomplete official BF16 checkpoint",
+        )
+        return
     require(
         record["verified"] is True
         and record["revision"] == RELEASE
@@ -31,7 +39,8 @@ def model(record):
 
 
 def native(folder):
-    model(read(folder / "model.json"))
+    checkpoint = read(folder / "model.json")
+    model(checkpoint)
     (baseline,) = (folder / "native").glob("*/manifest.json")
     report = coverage(
         argparse.Namespace(
@@ -54,6 +63,11 @@ def native(folder):
     )
     require(report["same_inputs"]["unexplained"] == 0, "Unexplained same-input differences")
     source = read(baseline)
+    if checkpoint["revision"] == OFFICIAL_REV:
+        hashes = pinned_list(Path(__file__).with_name("official_bf16.sha256"), OFFICIAL_LIST)
+        require(source["sha256_config"] == hashes["config.json"]
+                and source["sha256_index"] == hashes["model.safetensors.index.json"],
+                "Wrong official reference metadata")
     if source["sp"]:
         import hashlib
 

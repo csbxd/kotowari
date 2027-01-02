@@ -43,6 +43,63 @@ def contains_eos(ids):
     return z.Or(*[z.Contains(ids, z.Unit(z.IntVal(t))) for t in (200001, 200008)])
 
 
+def begin_guard():
+    """Bind request selection to the actual worker. Conversion success is a premise."""
+    root = Path(__file__).resolve().parents[2] / "cuda"
+    worker = """
+        if (cmd == "begin") {
+            media.clear();
+            forwarded = 0;
+            REQ(cin >> variant >> control);
+            REQ(variant >= 0 && variant <= 3);
+            REQ((variant & 1) ? (isfinite(control) && control >= 0 && control <= 2) : control == 0);
+            sampler.begin();
+            if ((variant >= 2) != delta::patch.official) {
+                REQ(cache.empty());
+                delta::select_model(variant >= 2);
+            }
+        } else"""
+    select = """
+        inline void select_model(bool official) {
+            if (official == patch.official) return;
+            REQ(patch.enabled());
+            for (auto &r : g) fence(r);
+            const int sign = official ? 1 : -1;
+            thread other([sign] { convert(g[1], sign); });
+            convert(g[0], sign);
+            other.join();
+            patch.official = official;
+        }"""
+    for name, expected in (("worker.cuh", worker), ("delta.cuh", select)):
+        src = re.sub(r"\s+", "", re.sub(r"//.*", "", (root / name).read_text()))
+        if src.count("".join(expected.split())) != 1:
+            raise RuntimeError(f"Review {name} before reusing the begin proof")
+
+    # The initial family is Coder393. Official weights can be active only
+    # after a successful conversion with the patch available.
+    enabled, active, empty = z.Bools("enabled active_official cache_empty")
+    v = z.Int("variant")
+    scale = z.FP("scale", z.Float32())
+    zero, two = (z.FPVal(n, z.Float32()) for n in (0, 2))
+    plain = z.fpEQ(scale, zero)
+    sp = z.And(z.fpGEQ(scale, zero), z.fpLEQ(scale, two))
+    valid = z.And(v >= 0, v <= 3, z.If(v % 2 == 1, sp, plain))
+    requested = v >= 2
+    swap = requested != active
+    admitted = z.And(valid, z.Implies(swap, z.And(empty, enabled)))
+    official = z.Or(v == 2, v == 3)
+    allowed = z.Or(z.And(z.Or(v == 0, v == 2), plain), z.And(z.Or(v == 1, v == 3), sp))
+    inv = [z.Implies(active, enabled)]
+    check("begin: four variants, legal SP strength, enabled family and empty cache on switch",
+          inv, admitted == z.And(allowed, z.Implies(official, enabled), z.Or(active == official, empty)))
+    check("begin: successful switch commits the requested family before sampling",
+          [*inv, admitted], z.If(swap, requested, active) == official)
+    check("using the SP bit to decide a weight change",
+          [*inv, admitted, empty, enabled], (v % 2 == 1) == official, mutant=True)
+    check("allowing a cross-family checkpoint", [*inv, valid, enabled, swap],
+          empty, mutant=True)
+
+
 def worker_guard(j, limit, token, proposal):
     """Read the actual short-circuit guard. Fail closed on changes to its context."""
     root = Path(__file__).resolve().parents[2]
@@ -227,6 +284,7 @@ def worker_test():
 
 
 if __name__ == "__main__":
+    begin_guard()
     bounds()
     coupling()
     reduction()

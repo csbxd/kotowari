@@ -1,6 +1,6 @@
 //! Validate client input before tokenization. Keep the order of messages, tools,
 //! parameters and arguments, all of which affect the release chat template.
-use crate::{CAP, MODELS, Normalized, VOCAB};
+use crate::{CAP, MODELS, ModelIds, Normalized, VOCAB};
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -223,13 +223,6 @@ fn fields(body: &mut Value, chat: bool) -> Result<()> {
 }
 
 fn sampling(body: &mut Value, chat: bool, default_spec: &str) -> Result<()> {
-    if body["model"].is_null() {
-        body["model"] = MODELS[0].into();
-    }
-    check(
-        body["model"].as_str().is_some_and(|s| MODELS.contains(&s)),
-        "unknown model",
-    )?;
     if body["spec"].is_null() {
         body["spec"] = default_spec.into();
     }
@@ -1226,8 +1219,24 @@ fn tools(body: &mut Value) -> Result<(Value, Vec<String>)> {
     ))
 }
 
-pub fn normalize(mut body: Value, chat: bool, default_spec: &str) -> anyhow::Result<Normalized> {
+pub fn normalize(body: Value, chat: bool, default_spec: &str) -> anyhow::Result<Normalized> {
+    normalize_for(body, chat, default_spec, crate::configured_models()?)
+}
+
+pub(crate) fn normalize_for(
+    mut body: Value,
+    chat: bool,
+    default_spec: &str,
+    models: ModelIds,
+) -> anyhow::Result<Normalized> {
     fields(&mut body, chat)?;
+    if body["model"].is_null() {
+        body["model"] = MODELS[0].into();
+    }
+    let model_id = models
+        .iter()
+        .position(|id| body["model"] == *id)
+        .ok_or(Invalid("unknown model"))? as u8;
     sampling(&mut body, chat, default_spec)?;
     let cache_key = metadata(&body)?;
     let (schemas, forced) = if chat {
@@ -1239,6 +1248,7 @@ pub fn normalize(mut body: Value, chat: bool, default_spec: &str) -> anyhow::Res
         (json!({}), Vec::new())
     };
     Ok(Normalized {
+        model_id,
         body,
         schemas,
         forced,

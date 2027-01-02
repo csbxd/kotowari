@@ -1,9 +1,42 @@
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{
+    env,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 pub const CAP: usize = 1_048_576;
 pub const VOCAB: usize = 202_048;
+// Array positions are the worker's "begin" variant IDs. Bit 0 selects SP,
+// bit 1 the official weights. Keep the default and the two existing IDs stable.
 pub const MODELS: [&str; 2] = ["coder393", "coder393-sp"];
+const DUAL_MODELS: [&str; 4] = [MODELS[0], MODELS[1], "glimmer", "glimmer-sp"];
+
+pub type ModelIds = &'static [&'static str];
+
+/// The worker inherits the same environment and verifies the file before "ready".
+pub fn configured_models() -> anyhow::Result<ModelIds> {
+    delta_models(
+        env::var_os("KOTOWARI_DELTA_FILE").as_deref(),
+        env::var_os("KOTOWARI_DELTA_SHA256").as_deref(),
+    )
+}
+
+fn delta_models(file: Option<&OsStr>, digest: Option<&OsStr>) -> anyhow::Result<ModelIds> {
+    match (file, digest) {
+        (None, None) => Ok(&MODELS),
+        (Some(path), Some(sha))
+            if Path::new(path).is_absolute()
+                && sha.len() == 64
+                && sha.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit) =>
+        {
+            Ok(&DUAL_MODELS)
+        }
+        _ => anyhow::bail!(
+            "set KOTOWARI_DELTA_FILE to an absolute path and KOTOWARI_DELTA_SHA256 to its 64-digit hex digest, or unset both"
+        ),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ImageInput {
@@ -26,6 +59,7 @@ pub struct Prompt {
 }
 
 pub struct Normalized {
+    pub model_id: u8,
     pub body: Value,
     pub schemas: Value,
     pub forced: Vec<String>,
@@ -71,3 +105,22 @@ pub mod render;
 pub mod request;
 pub mod responses;
 pub mod slot;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glimmer_requires_a_path_and_digest() {
+        let file = Some(OsStr::new("/models/weights.delta"));
+        let hash = "Ab".repeat(32);
+        let digest = Some(OsStr::new(&hash));
+        assert_eq!(delta_models(None, None).unwrap(), &MODELS);
+        assert_eq!(delta_models(file, digest).unwrap(), &DUAL_MODELS);
+        assert!(delta_models(file, None).is_err());
+        assert!(delta_models(None, digest).is_err());
+        assert!(delta_models(Some(OsStr::new("relative")), digest).is_err());
+        assert!(delta_models(file, Some(OsStr::new("abcd"))).is_err());
+        assert!(delta_models(file, Some(OsStr::new(&"x".repeat(64)))).is_err());
+    }
+}

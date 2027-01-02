@@ -136,7 +136,7 @@ int worker() {
     StateTrace state;
 #endif
     int variant = 0, forwarded = 0;
-    cout << "ready" << endl;
+    cout << (delta::patch.enabled() ? "ready delta1" : "ready") << endl;
     string cmd;
     while (cin >> cmd) {
         ostringstream reply;
@@ -144,9 +144,14 @@ int worker() {
             media.clear();
             forwarded = 0;
             REQ(cin >> variant >> control);
-            REQ((variant == 0 && control == 0) ||
-                (variant == 1 && isfinite(control) && control >= 0 && control <= 2));
+            REQ(variant >= 0 && variant <= 3);
+            REQ((variant & 1) ? (isfinite(control) && control >= 0 && control <= 2) : control == 0);
             sampler.begin();
+            // The Rust slot drops incompatible checkpoints before begin.
+            if ((variant >= 2) != delta::patch.official) {
+                REQ(cache.empty());
+                delta::select_model(variant >= 2);
+            }
         } else if (cmd == "vision") {
             int offset, h, w, packed = 0;
             REQ(cin >> offset >> h >> w);

@@ -1,5 +1,5 @@
 use super::*;
-use crate::Token;
+use crate::{DUAL_MODELS, MODELS, Token};
 use axum::{body::Body, http::Method};
 use tokenizers::models::bpe::BPE;
 use tokio::{
@@ -10,7 +10,7 @@ use tower::ServiceExt;
 
 fn fixture() -> (String, Arc<Api>, mpsc::Receiver<Job>) {
     let token = Uuid::new_v4().simple().to_string();
-    let (api, jobs) = Api::new(Sha256::digest(token.as_bytes()).into());
+    let (api, jobs) = Api::new(Sha256::digest(token.as_bytes()).into(), &MODELS);
     (format!("Bearer {token}"), api, jobs)
 }
 
@@ -97,6 +97,48 @@ async fn metadata_auth_and_readiness() -> Result<()> {
     drop(full);
     api.ready.store(false, Ordering::Relaxed);
     assert_eq!(get(&api, "/health", &[]).await?.0, 503);
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_list_and_all_request_types_use_the_same_aliases() -> Result<()> {
+    for models in [&MODELS[..], &DUAL_MODELS[..]] {
+        let (api, _jobs) = Api::new(Sha256::digest(b"key").into(), models);
+        let auth = ["Bearer key"];
+        let list = get(&api, "/v1/models", &auth).await?.1;
+        assert_eq!(list["data"].as_array().unwrap().len(), models.len());
+        let mut render = Renderer::for_test(tokenizer(), "x")?;
+        render.models = models;
+        for (i, name) in DUAL_MODELS.iter().enumerate() {
+            let path = format!("/v1/models/{name}");
+            let (status, details) = get(&api, &path, &auth).await?;
+            if i < models.len() {
+                assert_eq!(status, 200);
+                assert_eq!(details["id"], *name);
+                assert_eq!(details, list["data"][i]);
+            } else {
+                assert_eq!(status, 404);
+            }
+            for (endpoint, body) in [
+                (Endpoint::Text, json!({"model":name,"prompt":[42]})),
+                (
+                    Endpoint::Chat,
+                    json!({"model":name,"messages":[{"role":"user","content":"x"}]}),
+                ),
+                (Endpoint::Responses, json!({"model":name,"input":"x"})),
+            ] {
+                let result = prepare(&render, endpoint, Bytes::from(body.to_string()), 0.5, "off");
+                if i < models.len() {
+                    let (prepared, _) = result.expect("model enabled");
+                    assert_eq!(prepared.body["model"], *name);
+                    let variant = [(0, 0.), (1, 0.5), (2, 0.), (3, 0.5)][i];
+                    assert_eq!(prepared.prompt.variant, variant);
+                } else {
+                    assert_eq!(result.err().expect("model disabled").status(), 404);
+                }
+            }
+        }
+    }
     Ok(())
 }
 

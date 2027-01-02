@@ -1,21 +1,21 @@
 # kotowari
 
-双 RTX 4080 SUPER（每卡 32 GB）的 [Muse-Glimmer-1.5-30B-Coder393-EfficientThink](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) 推理引擎。**Rust 主机 + CUDA 工作进程**。模型准备、图像预处理、对话模板、采样和 HTTP 服务均可在没有 Python 的机器上运行。
+双 RTX 4080 SUPER（每卡 32 GB）的 [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) 与 [Coder393-EfficientThink](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) 推理引擎。**Rust 主机 + CUDA 工作进程**。模型准备、图像预处理、对话模板、采样和 HTTP 服务均可在没有 Python 的机器上运行。
 
-- `coder393` 和 `coder393-sp` 共用一套主权重、视觉塔和 KV 池。按变体、投影强度、图像和缓存命名空间隔离请求。
+- 默认提供 `coder393` 和 `coder393-sp`。启用[主存差分](docs/weight-delta.md)后增加 `glimmer` 和 `glimmer-sp`。四个别名共用一套 GPU 权重空间、视觉塔、DFlash-2 和 KV 池。切换权重时清空不兼容的前缀。
 - 总预算 **1,048,576 tokens**，含图像、提示和生成。39 层使用 2,048 滑窗，13 层全局注意力覆盖整个提示。
 - 50 层 BF16 视觉塔按层从锁页主存传入已有工作区。支持 PNG、JPEG、WebP 内联截图、多图消息和按帧输入的视频。
 - 兼容 OpenAI Chat Completions、Completions 和无状态 Responses 的常用请求。支持工具调用、流式输出、推理通道、DFlash-2 和多轮前缀复用。
 
-**数值约束优先。** 主干保持原生 BF16 残差和舍入边界，SP 只在投影内部使用 FP32。验收以发布者的 Coder393 BF16 权重运行 Transformers 5.19.0 为参考。浮点规约顺序仍可能改变 logits 和生成结果。已有验证不构成对任意输入及 GPU 指令的逐位等价保证。见[验证方法与边界](docs/validation.md)。
+**数值约束优先。** 主干保持原生 BF16 残差和舍入边界，SP 只在投影内部使用 FP32。两版转换必须逐 bit 还原目标发布版的完整 BF16 权重。推理验收以各自发布的 BF16 权重运行 Transformers 5.19.0 为参考。浮点规约顺序仍可能改变 logits 和生成结果。已有验证不构成对任意输入及 GPU 指令的逐位等价保证。见[验证方法与边界](docs/validation.md)。
 
 ## 准备与构建
 
 Rust 主机需要 Rust 1.89 或更新版本（2024 版次）、C 编译器、pkg-config 和 libturbojpeg 3 开发包。克隆后可先用 `cargo test --locked` 在 CPU 上自检，无需权重、CUDA 或 Python。只下载词表和模板也能[核对分词和消息渲染](docs/validation.md#rust-主机自检)。
 
-完整构建使用 Linux x86-64、两张支持双向 CUDA peer access 的 32 GB 卡、CUDA Toolkit 13.4、C++17 编译器、GNU Make、Bash 和 Git。首次构建需要访问 Cargo 注册表和上游依赖。
+完整构建使用 Linux x86-64、两张支持双向 CUDA peer access 的 32 GB 卡、CUDA Toolkit 13.4、C++17 编译器、OpenSSL 开发库、GNU Make、Bash 和 Git。首次构建需要访问 Cargo 注册表和上游依赖。
 
-将 [Coder393 BF16 发布目录](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink/tree/3e1508a670e83a619ee9b7d932455bfc4b752ede/BF16) 和自行选择的 [SP 方向文件](docs/service.md#配置-sp-方向) 放在本机。构建时同时准备两个别名，只有 `coder393-sp` 使用这份方向。
+将 [Coder393 BF16 发布目录](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink/tree/3e1508a670e83a619ee9b7d932455bfc4b752ede/BF16) 和自行选择的 [SP 方向文件](docs/service.md#配置-sp-方向) 放在本机。默认构建准备两个 Coder393 别名。带 `-sp` 后缀的别名使用这份方向。
 
 ```text
 ~/models/coder393/
@@ -47,6 +47,10 @@ ldd build/kotowari | grep libcublas
 更换模型目录或方向文件后，更新环境变量并运行 `./scripts/prepare_model.sh`，再重新启动 CLI 或前台服务。使用 systemd 时，修改 `~/.config/kotowari/server.env` 后重启用户服务即可。每次启动前，systemd 都会先调用 `verify`，按发布者清单核验 23 个模型文件，再运行 `prepare` 生成索引和方向文件。
 
 [CUDA 依赖](scripts/prepare_cuda.sh)固定 FlashAttention 与 CUTLASS 的版本。目标模型使用原生精度边界的注意力内核，草稿模型使用 FlashAttention。[数值库准备脚本](scripts/prepare_blas.sh)按摘要固定与参考环境一致的 NVIDIA cuBLAS 和 cuBLASLt 13.4.3.11。可设置 `KOTOWARI_CUBLAS_DIR` 指向已有的两份共享库，或让脚本用 curl 和 unzip 提取官方安装包。仓库不分发权重和第三方库文件。
+
+## 可选的双权重切换
+
+在 Coder393 基础上，按[离线生成与双向验证](docs/weight-delta.md)准备差分文件。配置 `KOTOWARI_DELTA_FILE` 和 `KOTOWARI_DELTA_SHA256` 后重启即可通过请求中的 `model` 选择官方版。主存常驻一份差分，切换按请求串行执行。默认模型仍为 `coder393`。官方系列默认 `top_k=64`，Coder393 系列保持 `top_k=20`。仓库不发布差分文件。
 
 ## 运行
 

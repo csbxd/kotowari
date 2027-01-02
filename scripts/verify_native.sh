@@ -33,7 +33,11 @@ if [[ -e "$out" ]]; then
 fi
 mkdir -p "$out"
 make "$worker"
-"$host" verify > "$out/model.json"
+if [[ ${KOTOWARI_NATIVE_OFFICIAL:-0} == 1 ]]; then
+    "$py" -m checks.checkpoint_pair --reference-only --official "${KOTOWARI_MODEL_DIR:?}" > "$out/model.json"
+else
+    "$host" verify > "$out/model.json"
+fi
 "$host" prepare
 sha256sum "$worker" "$host" > "$out/programs.sha256"
 

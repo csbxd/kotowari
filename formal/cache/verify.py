@@ -225,7 +225,15 @@ def prefix():
     # First mismatch indices are the lengths of the corresponding common
     # prefixes. Missing image entries use the end of their respective text.
     token, image, prior = z.Ints("token_mismatch image_mismatch old_image_mismatch")
-    enabled, variant, scale, salt = z.Bools("enabled same_variant same_scale_bits same_cache_key")
+    enabled, scale, salt = z.Bools("enabled same_scale_bits same_cache_key")
+    old_id, new_id = z.Ints("old_id new_id")
+    variants = [between(old_id, 0, 4), between(new_id, 0, 4)]
+    variant = old_id == new_id
+    same_weights = (old_id >= 2) == (new_id >= 2)
+    same_sp = old_id % 2 == new_id % 2
+    check("four aliases identify both weights and SP", variants,
+          variant == z.And(same_weights, same_sp))
+    check("SP alone as cache identity", variants, z.Implies(same_sp, same_weights), mutant=True)
     identity = z.And(enabled, variant, scale, salt)
     common = small(small(n, m), small(token, small(image, prior)))
     last, a, b = z.Ints("last_shared new_end old_end")
@@ -274,6 +282,11 @@ def prefix():
         z.Implies(keep, k >= at),
         mutant=True,
     )
+    # Any retained, positive, old checkpoint implies matching weights.
+    # With none retained, a cancelled begin cannot expose the old global KV.
+    check("a weight switch drops every positive checkpoint before begin",
+          [*branch, *variants, z.Implies(bound > 0, identity), z.Not(same_weights)],
+          z.And(p == 0, z.Not(safe)))
     # Model one old point and one new tile. An explicit cancellation check
     # cannot separate a completed worker change from its host list update.
     stops, events = prefill_events()
@@ -1561,8 +1574,34 @@ def draft_mask():
     )
 
 
+def weight_switch():
+    # The caller fences both streams and owns the whole prompt buffer.
+    # Bound one copy into one rank's staging half and the reused FP32 space.
+    rank, offset, n, size = z.Ints("delta_rank delta_offset delta_copy delta_record")
+    half = chunk * H
+    addr = rank * half
+    check("disjoint host halves and in-bounds delta staging",
+          [4096 <= chunk, chunk <= CHUNK, between(rank, 0, 2),
+           0 < size, size <= 78 << 20, 0 <= offset, 0 < n, n <= half, offset + n <= size],
+          z.And(addr + n <= 2 * half, z.Or(rank == 1, addr + n <= half),
+                offset + n <= chunk * 2 * F * 4))
+    for width in (G * H, H * A, 2 * F * H, H * F):
+        check(f"unpacked matrix of {width} words fits wbuf", [], width <= (V // 4) * H)
+    # This is the arithmetic after decoding, independently of the entropy code.
+    coder, official = z.BitVecs("coder_bf16_bits official_bf16_bits", 16)
+    delta = official - coder
+    signed = z.SignExt(16, delta)
+    plus = z.Extract(15, 0, z.ZeroExt(16, coder) + signed)
+    minus = z.Extract(15, 0, z.ZeroExt(16, official) - signed)
+    check("bidirectional BF16 word identity after exact delta decode", [],
+          z.And(plus == official, minus == coder))
+    check("wrong sign on reverse", [],
+          z.Extract(15, 0, z.ZeroExt(16, official) + signed) == coder, mutant=True)
+
+
 def main():
     verify_sources()
+    weight_switch()
     print(f"Z3 {z.get_version_string()}")
     check("empty cache base case", [p == 0], z.And(z.Not(needed(p)), z.Not(between(k, 0, p))))
     copies()

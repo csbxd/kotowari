@@ -84,7 +84,10 @@ def test():
     models = "/v1/models"
     ids = [r["id"] for r in api(models)["data"]]
     ctx = api("/props")["default_generation_settings"]["n_ctx"]
-    assert ids == [BASE, SP] and ctx == 1048576
+    expected = [BASE, SP]
+    if os.getenv("KOTOWARI_TEST_DUAL") == "1":
+        expected.extend(["glimmer", "glimmer-sp"])
+    assert ids == expected and ctx == 1048576
     record(
         "endpoint",
         health=api("/health", authorized=False),
@@ -129,6 +132,13 @@ def test():
     mem = memory()
     assert len(mem) == 2 and mem[0][0] == mem[1][0]
     assert refs[BASE] != refs[SP]
+    for model in ids:
+        k = 64 if model in ("glimmer", "glimmer-sp") else 20
+        params = dict(model=model, prompt=prompt, temperature=1, seed=393, max_tokens=12)
+        defaults = api(raw, params)["choices"]
+        assert api(raw, dict(params, top_k=k))["choices"] == defaults
+        assert api(raw, dict(params, top_k=1))["choices"] == api(raw, dict(params, temperature=0))["choices"]
+        record("top_k_default", model=model, k=k, override=True)
     # n_probs preserves the legacy per-token objects. Standard text
     # completions use parallel arrays. Compare an entirely visible code
     # continuation, since the legacy format also reports special tokens.

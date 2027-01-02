@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <strings.h>
 #include <fstream>
 #include <vector>
 #include <string>
@@ -602,8 +604,10 @@ void transfer_window(vector<unsigned char> &state, bool save, int pos = RING) {
 
     REQ(off == state.size());
 }
+#include "delta.cuh"
 #include "vision.cuh"
 #include "worker.cuh"
+#include "../checks/delta_bench.cuh"
 void job(string path, int count, int spec, int stop, string dump) {
     ifstream f(path, ios::binary | ios::ate);
     REQ(f.good());
@@ -724,7 +728,8 @@ int main(int argc, char **argv) {
         files.push_back(f);
     REQ(files.size() == 627);
     draft_enabled = argc > 5 && atoi(argv[5]);
-    rpc_mode = argc > 6 && string(argv[6]) == "rpc";
+    bool benchmark_delta = argc > 6 && string(argv[6]) == "delta-bench";
+    rpc_mode = benchmark_delta || (argc > 6 && string(argv[6]) == "rpc");
     if (draft_enabled) {
         ifstream d("draft.idx");
         while (d >> f.path >> f.offset >> f.n >> f.k)
@@ -752,6 +757,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "ready seconds=%.4f raw=%d cap=%d chunk=%d p2p=1\n", now() - t, raw, cap, chunk);
     if (rpc_mode) {
         REQ(draft_enabled && chunk >= 4096);
+        delta::patch.load();
+        if (benchmark_delta) {
+            REQ(argc == 9);
+            vision::load();
+            return delta_bench::run(argv[7], atoi(argv[8]));
+        }
         return worker();
     }
     cout << "ready" << endl;

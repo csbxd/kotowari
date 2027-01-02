@@ -54,7 +54,8 @@ refenv/bin/python -m checks.fixtures
 CUDA_VISIBLE_DEVICES='' refenv/bin/python -m unittest \
   checks.native_text_test checks.native_vision_test checks.test_compare_traces \
   checks.test_reduce_attention checks.test_long_attention checks.harness_test \
-  checks.test_directions checks.test_score_audit checks.test_linear_controls checks.test_linear_schedule \
+  checks.test_directions checks.test_delta_result checks.test_checkpoint_pair \
+  checks.test_score_audit checks.test_linear_controls checks.test_linear_schedule \
   checks.test_dense_head checks.test_vision_attention
 refenv/bin/python -m checks.compare_render --extended --model "$KOTOWARI_MODEL_DIR" --binary target/release/kotowari
 refenv/bin/python -m checks.media_parity --extended --model "$KOTOWARI_MODEL_DIR" --binary target/release/kotowari
@@ -80,6 +81,10 @@ PYTHON=target/formal-venv/bin/python ./scripts/prove.sh
 | [KV 与缓存](formal-cache.md) | 滑窗归纳、投机回退、缓存身份、工作区容量和位置边界 |
 | [采样](formal-sampling.md) | 在目标分数相同的前提下，随机字、惩罚计数和提交序列一致 |
 | [视觉](formal-vision.md) | 静态图与视频组的索引、时间配对、插值、窗口、投影和文本写入 |
+
+## 双版本权重验证
+
+[差分验证流程](weight-delta.md)分别从发布文件、CPU 解码、双卡读回和推理路径核对两版。双版服务运行 HTTP 验收时设置 `KOTOWARI_TEST_DUAL=1`，使模型列表检查要求四个别名。
 
 ## 独占双卡验证
 
