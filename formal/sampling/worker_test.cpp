@@ -242,20 +242,22 @@ void rpc_test(int temp, int eos, int block_width, bool capture = false) {
         expected.push_back(token);
         replies << ' ' << token;
     };
+    auto write_row = [&](int i) {
+        vector<float> row(2 * V, -20.f);
+        if (end_id && i == final_index)
+            row[end_id] = 0;
+        else
+            row[i] = row[V + i] = 0;
+        replies.write(reinterpret_cast<const char *>(row.data()), 2 * V * sizeof(float));
+    };
     auto scores = [&](int count) {
         if (!capture)
             return;
         commands << "sampled_scores " << count << '\n';
         replies << '\n';
         int end = expected.size();
-        for (int i = end - count; i < end; ++i) {
-            vector<float> row(2 * V, -20.f);
-            if (end_id && i == final_index)
-                row[end_id] = 0;
-            else
-                row[i] = row[V + i] = 0;
-            replies.write(reinterpret_cast<const char *>(row.data()), 2 * V * sizeof(float));
-        }
+        for (int i = end - count; i < end; ++i)
+            write_row(i);
         replies << "ok";
     };
     emit();
@@ -268,6 +270,14 @@ void rpc_test(int temp, int eos, int block_width, bool capture = false) {
             emit();
         scores(count);
     }
+    // With an EOS the last block can contain rejected rows; without one
+    // it ends at the budget. A full live hit needs the last *committed*
+    // row from each rank. It samples afresh using the new request's seed.
+    commands << "resume " << start + final_index << " 0 0 1 1 2 1 1 0 393 0\nscores\nfirst\n";
+    replies << "\nok\n";
+    write_row(final_index);
+    int first = (mt19937_64(393)() >> 63 ? V : 0) + final_index;
+    replies << "ok\nok " << (end_id ? end_id : first);
     row_scores(0, 0);
     istringstream input(commands.str());
     ostringstream output;

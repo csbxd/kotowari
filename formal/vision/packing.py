@@ -30,7 +30,7 @@ def bind(root):
         span(slot, "    async fn ack(", "    async fn begin("),
         span(slot, "self.input.write_all(format!", "            self.output.read_exact"),
         span(slot, "    async fn vision(", "    async fn sample("),
-        span(slot, "        let mut staged = None;", "        let cached = self"),
+        span(slot, "        let mut staged = None;", "        let resume = self"),
         span(slot, "        let mut images = images\n", "            if save {"),
         span(worker, '        } else if (cmd == "vision")', '        } else if (cmd == "forward")'),
         span(worker, '        } else if (cmd == "features")', '        } else if (cmd == "memory")'),
@@ -40,7 +40,7 @@ def bind(root):
     ]
     check(
         sha256("\n".join(source).encode()).hexdigest(),
-        "5a38047e051b1eeb8819f8e6d3d88aa864b8622bdc2cac769bc456fd8522c33d",
+        "71e731d62f07173833571a19d141346cf2a53f96c611cfe5c3a454e5f732c212",
         "review packed vision protocol",
     )
     return slot, worker, source[-1]

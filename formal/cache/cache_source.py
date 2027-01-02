@@ -182,7 +182,9 @@ def prefill_events():
             'format!("drop {at}")',
             "self.checkpoints.remove(i)",
             "self.prefix.insert(prefix)",
-            "self.worker.begin(",
+            ".begin(prefix.variant, params, resume.then_some(cached))",
+            'format!("save {n}")',
+            "self.checkpoints.push(n)",
             'format!("restore {cached}")',
             ".skip_while(",
             "staged.take_if(",
@@ -208,12 +210,14 @@ def check_probe_scope(source):
 
 
 def worker_kv():
-    # Bind only checkpoint and KV-changing commands. Diagnostic score
-    # requests and sampling internals are outside the cache proof.
+    # Include the live cursor and the committed logit row used by resume.
+    # Diagnostic score requests and sampling internals are checked separately.
     worker = (CUDA / "worker.cuh").read_text()
     yield fragment(worker, "struct Checkpoint {", "int worker()")
+    yield fragment(worker, "    int variant = 0,", "\n")
     for guard in (
         'cmd == "begin"',
+        'cmd == "resume"',
         'cmd == "vision"',
         'cmd == "forward"',
         'cmd == "save" || cmd == "restore" || cmd == "drop"',
@@ -267,11 +271,13 @@ def verify_sources():
         fragment(video, "let digest = Sha256::new()", "\n        });"),
     )
     reviewed(
-        "cold tiles, prefix identity and branch selection",
-        "d4af8bfc2568599691f27cfe60ef6455c319daf65aeaaeb348821466c5bf72de",
+        "cold tiles, prefix identity, live decode and branch selection",
+        "4ed103f0fe5a5e0e2a211883cc7d5c3b885d3d3e34c6f4d465e670d1ef247054",
         fragment(slot, "fn new(ids:", "struct Worker"),
+        fragment(slot, "async fn begin(", "async fn forward("),
         fragment(slot, "async fn vision(", "\n    }"),
         slot_prefill,
+        fragment(slot, "pub async fn generate(", "\n}\n"),
         fragment(
             (ROOT / "src/assets.rs").read_text(),
             'let text = &root["text_config"];',
@@ -296,7 +302,7 @@ def verify_sources():
     )
     reviewed(
         "window snapshots, replay, worker",
-        "bd8af20a56b10636af27fb480ec8e833f6efcbb02be3e57b4f21438f4157aab2",
+        "931713c46719bf82f473f739c682fa207141b37991fda158a85563d42763fc24",
         fragment(engine, "void transfer_window(", '#include "vision.cuh"'),
         fragment(engine, "bool branch =", "vector<int> ids(n);"),
         fragment(engine, "int t = min<long>(", "if (top.size())"),

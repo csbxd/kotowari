@@ -85,6 +85,7 @@ def check(label, premises, goal, *, mutant=False):
         coords += z.BitVecs("shared_base vector_row vector_col", 32)
         coords += z.Ints("part grid_y warp column begin end tile_begin tile")
         coords += z.Ints("start image_rows at cover old_data new_data skip_items index staged")
+        coords += z.Ints("old_prompt cold_until token_mismatch image_mismatch old_image_mismatch")
         witness = ", ".join(f"{a}={model[a]}" for a in coords if model[a] is not None)
         print(f"counterexample: {label} ({witness})")
     else:
@@ -207,6 +208,59 @@ def global_step():
     )
 
 
+def decode_tail():
+    # At entry to next, the first proposal is the pending anchor, and the
+    # first c-1 samples equal the remaining accepted inputs (sampling/verify.py).
+    # Every already forwarded forced header row counts as one input and
+    # one output. first contributes just one output and no new KV.
+    prompt, forced, emitted = z.Ints("prompt forced emitted")
+    domain = [
+        *COMMIT, t <= DW, prompt > 0, 0 <= forced, forced < emitted,
+        p == prompt + emitted - 1, p + t < cap,
+    ]
+    check(
+        "first sample leaves the forced prefix intact",
+        [*domain, emitted == forced + 1],
+        p == prompt + forced,
+    )
+    # After this reply, [0, c) of the block has been committed. The last
+    # sampled ID is an input only to a later step. Its KV cannot be reused.
+    end = prompt + emitted + c - 1
+    source = z.If(j == 0, emitted - 1, emitted + (j - 1))
+    check(
+        "decode continuation covers the anchor and only verified inputs",
+        [*domain, between(j, 0, c)],
+        z.And(end == p + c, end < cap, p + j == prompt + source,
+              between(source, forced, emitted + c - 1)),
+    )
+    check(
+        "publishing the pending sample reads a rejected row",
+        [*domain, c < t, k == p + c],
+        z.Implies(k < end + 1, k < p + c),
+        mutant=True,
+    )
+    # The draft ring advances on the whole accepted RPC, even when the
+    # caller stops reading the reply. A shorter visible prefix is unsafe.
+    check(
+        "resuming after only one emission of a longer DFlash commit",
+        [*domain, p == WINDOW, c == DW, needed(p), needed(p + 1), between(j, 0, c)],
+        k % WINDOW != (p + j) % WINDOW,
+        mutant=True,
+    )
+    row = c - 1
+    check(
+        "live logits belong to the last committed input on each rank",
+        domain,
+        z.And(p + row == end - 1, between(row, 0, t), row * V + V <= DW * V),
+    )
+    check(
+        "using the last proposed logits after rejection",
+        [*domain, c < t],
+        p + t - 1 == end - 1,
+        mutant=True,
+    )
+
+
 def prefix():
     # A cut after pos is bounded by size. Otherwise Rust uses size itself
     # or the highest power of two <= size (the contract of usize::ilog2).
@@ -242,7 +296,7 @@ def prefix():
     shared = z.If(extend, a, last)
     # One induction step of zip(...).take_while(...), with last=0 initially.
     check(
-        "Prefix::shared stops at the first incompatible tile",
+        "Prefix::common_tiles stops at the first incompatible tile",
         [
             0 <= last,
             last < a,
@@ -272,6 +326,62 @@ def prefix():
         [0 <= best, best < at, best <= bound],
         z.And(best <= candidate, candidate <= bound, z.Implies(at <= bound, at <= candidate)),
     )
+    # A live decode has m actual input IDs, including the already forwarded
+    # output. It is usable only at its end. The common cold-schedule bound
+    # still limits every fallback checkpoint.
+    prompt, cold, tiles = z.Ints("plan_end cold_until common_tiles")
+    valid = m > prompt
+    exact = z.And(tiles == n, tiles == prompt)
+    fallback = z.If(exact, tiles, small(tiles, cold))
+    limit = z.If(identity, z.If(z.And(valid, common == m), m, fallback), 0)
+    activate = z.And(valid, limit == m)
+    selected = z.If(activate, limit, best)
+    choices = [
+        *variants, between(m, 1, CAP + 1), between(n, 1, CAP + 1),
+        0 < prompt, prompt <= m, 0 <= cold, cold <= prompt,
+        0 <= tiles, tiles <= common, tiles <= prompt, 0 <= best, best <= limit,
+        z.Or(best <= cold, best == prompt),
+    ]
+    check(
+        "live hit or checkpoint respects namespace, tokens, media and input length",
+        choices,
+        z.And(
+            selected <= n, best <= selected,
+            z.Implies(selected > 0, z.And(identity, selected <= token, selected <= image, selected <= prior)),
+            z.Implies(activate, z.And(selected == m, m > prompt)),
+            z.Implies(z.Not(activate), z.And(selected <= tiles, z.Or(selected <= cold, exact))),
+        ),
+    )
+    check(
+        "mixed checkpoint is restorable only as a full prompt retry",
+        [*choices, z.Not(activate), selected > cold],
+        z.And(selected == n, selected == prompt, selected == common),
+    )
+    # Once a mixed path is taken, intersect the cold plans only through
+    # the old cold boundary. An older mixed endpoint cannot become an
+    # interior checkpoint of the newly extended prompt.
+    overlap = z.Int("cold_overlap")
+    new_cold = z.If(selected > cold, overlap, n)
+    retain = z.And(at <= limit, z.Or(at <= new_cold, at == n))
+    check(
+        "a retained mixed checkpoint is still the prompt end",
+        [*choices, cold < at, at == prompt, 0 <= overlap, overlap <= cold,
+         z.Implies(at <= limit, at <= best)],
+        z.Implies(retain, z.And(at == n, selected == n, new_cold <= cold)),
+    )
+    check(
+        "accepting a new image inside otherwise identical decode IDs",
+        [*choices, valid, identity, token == m, prior >= m, image < m, m < n],
+        selected == m,
+        mutant=True,
+    )
+    # The first cold endpoint strictly beyond the live tail can land at
+    # most one chunk past it. Clip that tile on the left before forwarding.
+    check(
+        "first suffix tile after decode stays within the worker chunk",
+        [*choices, activate, *STEP, between(selected, p, p + t), p + t <= n],
+        z.And(1 <= p + t - selected, p + t - selected <= chunk, p + t <= cap),
+    )
     keep = z.Bool("selected_by_saves")
     branch = [*STEP, p <= bound, bound <= cap, 0 < at, at <= cap, z.Implies(at <= bound, at <= p)]
     safe = z.And(at <= bound, keep)
@@ -298,6 +408,8 @@ def prefix():
         remove,
         publish,
         begin,
+        live_save,
+        live_push,
         restore,
         skip,
         take,
@@ -314,7 +426,8 @@ def prefix():
     check(
         "host and worker agree at prefill cancellation checks",
         [*branch, z.Or(*(phase == stop for stop in stops))],
-        z.And(removed == dropped, posted == z.And(requested, phase >= save)),
+        z.And(removed == dropped, posted == z.And(requested, phase >= save),
+              (phase >= live_push) == (phase >= live_save)),
     )
     check(
         "prefill drop, restore, forward and publish order",
@@ -327,6 +440,8 @@ def prefix():
             z.Implies(removed, dropped),
             z.Implies(z.And(phase >= publish, z.Not(removed)), at <= p),
             z.Implies(phase >= begin, phase >= publish),
+            z.Implies(phase >= live_save, phase >= begin),
+            z.Implies(phase >= live_push, phase >= live_save),
             z.Implies(phase >= restore, phase >= begin),
             z.Implies(phase >= skip, phase >= restore),
             z.Implies(phase >= take, phase >= skip),
@@ -1609,6 +1724,7 @@ def main():
     ring_step(WINDOW, draft=True)
     ring_step(WINDOW, mutant=True)
     global_step()
+    decode_tail()
     prefix()
     media_prefix()
     stills.verify(check)

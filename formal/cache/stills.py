@@ -35,21 +35,29 @@ def verify(check):
         probe = False if probe_at is None else probe_at == start
         return z.And(layout, z.Or(raw, z.And(z.Not(video), z.Or(probe, content))))
 
-    # Test one actual checkpoint. Prefix::shared_bound's lockstep scans
-    # constrain it by tokens, the entire tile schedule and all other media.
+    # Test one checkpoint or the live end. Only a complete live match can
+    # extend the bound beyond the compatible prefill checkpoint schedule.
     # A mismatch in this item clips the result at its earlier start.
     use, variant, scale, key = z.Bools("cache_enabled same_model same_scale_bits same_cache_key")
     ids, plan, others = z.Ints("id_limit tile_limit other_media_limit")
     namespace = z.And(use, variant, scale, key)
+    tail, resident = z.Bool("has_decode"), z.Int("resident_end")
+
+    def covers(point, match):
+        return z.And(
+            point <= ids, point <= others,
+            z.Or(match, z.And(point <= start, point <= old_start)),
+        )
+
+    def live_match(match):
+        return z.And(tail, covers(resident, match))
 
     def eligible(point, match, scope=namespace):
         return z.And(
             scope,
             point > 0,
-            point <= ids,
-            point <= plan,
-            point <= others,
-            z.Or(match, z.And(point <= start, point <= old_start)),
+            point <= z.If(live_match(match), resident, plan),
+            covers(point, match),
         )
 
     domain = [
@@ -68,7 +76,9 @@ def verify(check):
         0 <= ids,
         ids <= CAP,
         0 <= plan,
-        plan <= CAP,
+        plan <= resident,
+        1 <= resident,
+        resident <= CAP,
         0 <= others,
         others <= CAP,
         z.Implies(known, z.Not(prior_video)),
@@ -90,14 +100,14 @@ def verify(check):
     verified = z.And(z.Not(video), known, compared, old == new)
 
     check(
-        "ordinary restore checks layout, namespace, tokens, tiles and content",
+        "restore checks layout, namespace, tokens, schedule or live end and content",
         domain,
         z.Implies(
             restore,
             z.And(
                 namespace,
                 at <= ids,
-                at <= plan,
+                z.Or(at <= plan, live_match(strict)),
                 at <= others,
                 z.Implies(crosses, z.And(expected, old == new, z.Or(raw, verified))),
             ),
@@ -130,7 +140,7 @@ def verify(check):
             namespace,
             cover >= end,
             cover <= ids,
-            cover <= plan,
+            z.Or(cover <= plan, live_match(probe)),
             cover <= others,
         ),
     )
@@ -147,6 +157,11 @@ def verify(check):
         "mismatch stages the new payload and excludes dependent cache points",
         [*domain, compared, old != new],
         z.And(current == new, z.Not(strict), z.Implies(restore, at <= start)),
+    )
+    check(
+        "a speculative live match cannot survive a changed BF16 payload",
+        [*domain, live_match(probe), compared, old != new],
+        z.And(z.Not(live_match(strict)), z.Not(eligible(resident, strict))),
     )
 
     # Exact-encoding restore may land inside an image and must reload it

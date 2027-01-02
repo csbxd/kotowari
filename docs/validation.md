@@ -1,6 +1,6 @@
 # 如何验证 Coder393 的数值与能力
 
-验收分成四个独立问题。权重能否逐位还原，算子的差异能否用规约顺序重放，跨请求缓存和投机验证是否改变同一目标的结果，以及客户端传入的信息是否正确进入模型。任何一项都不能代替其他项。
+验收分成四个独立问题。权重能否逐位还原，算子差异能否归因于规约顺序或同标称精度下的原生指令内部舍入，跨请求缓存和投机验证是否改变相同计算历史的结果，以及客户端传入的信息是否正确进入模型。任何一项都不能代替其他项。
 
 实测数据、差异数量与样本边界见[双卡验证记录](measurements.md)。
 
@@ -9,7 +9,7 @@
 基准为[发布者的 Coder393 BF16](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink/tree/3e1508a670e83a619ee9b7d932455bfc4b752ede/BF16)及该目录的配置、分词器、模板、图像和视频处理器。使用官方 Transformers 5.19.0 的 `MuseGlimmerForConditionalGeneration`，以原生 BF16 权重运行 eager 前向。参考进程按层装载原始张量以限制显存。详细版本与差异见[参考来源](native-provenance.md)。
 
 - **先保留端到端差异。** 两边独立计算，直接比较所有采集位置的位型，报告首处分歧、差异数量和词表覆盖。最终 logits 可以有位差，接近的余弦、NLL 和少量相同 token 均不能解释原因。
-- **只在可对齐的地方要求相同。** 逐观测点固定上游操作数，再执行官方算子。逐元素运算、掩码、位置、精度转换都必须一致。含规约的步骤，需保留原始 BF16 输入及乘积集合，明确重放分片、加和及舍入。实现见[归一化与 SP](native_text.md)、[注意力](attention-witness.md)和[线性层](linear-witness.md)。
+- **只在可对齐的地方要求相同。** 逐观测点固定上游操作数，再执行官方算子。逐元素运算、掩码、位置、精度转换都必须一致。含规约的步骤，需保留原始 BF16 输入及乘积集合，明确重放分片、加和及舍入。归因于硬件原生算术时，须固定操作数并提供可复现的指令或内核对照。仅凭标称精度相同无法完成归因。实现见[归一化与 SP](native_text.md)、[注意力](attention-witness.md)和[线性层](linear-witness.md)。
 - **防止共有错误。** [张量采集](traces.md)区分直接观测和从累加器推导的值。后者需结合源码、独立控制计算和反例测试。参考与被测方使用同一组算子输入，不会把两边各自传播的差异当成下一步的新错误。
 - **失败即保留。** 直接比较器和逐点重放的退出码 1 表示确实观察到了差异。完整验证脚本只在这两个诊断步骤接受该返回值。后续必须把全部差异归入有证据的计算，缺失张量、非有限数、来源错配和未解释差异都会使验收失败。
 - **结论有限定范围。** 通过表示这些输入下的差异可逐项复现。它不能证明所有输入、驱动、编译器和第三方库实现都满足同一性质。改变 CUDA 版本、驱动、转换点、分块或库版本时必须重跑受影响的检查。
@@ -23,7 +23,7 @@
 ```bash
 export KOTOWARI_MODEL_DIR="${KOTOWARI_MODEL_DIR:-$HOME/models/coder393/BF16}"
 cargo test --locked --lib -- --include-ignored \
-  --skip slot::gpu::acceptance --skip slot::step_scores::committed
+  --skip slot::gpu:: --skip slot::step_scores::committed
 echo '{"model":"muse-glimmer-1.5-coder393","messages":[{"role":"user","content":"你好"}],"reasoning_effort":"low"}' |
   cargo run --locked -- render --date 2026-01-01
 ```
@@ -78,7 +78,7 @@ PYTHON=target/formal-venv/bin/python ./scripts/prove.sh
 |---|---|
 | [可逆存储](formal-codec.md) | BF16 位型、例外编码、布局与还原 |
 | [浮点计算图](formal-fp.md) | 相同规约接口下的逐元素计算、舍入、SP 开关及线程映射 |
-| [KV 与缓存](formal-cache.md) | 滑窗归纳、投机回退、缓存身份、工作区容量和位置边界 |
+| [KV 与缓存](formal-cache.md) | 滑窗归纳、投机回退、已提交解码末尾、缓存身份、工作区容量和位置边界 |
 | [采样](formal-sampling.md) | 在目标分数相同的前提下，随机字、惩罚计数和提交序列一致 |
 | [视觉](formal-vision.md) | 静态图与视频组的索引、时间配对、插值、窗口、投影和文本写入 |
 
@@ -122,6 +122,8 @@ VIDEO_DIR=validation/clips/bias72 ./scripts/verify_native.sh \
 
 ## 缓存、投机解码与满窗
 
+在已完成 `./build.sh` 的目录中独占双卡运行。主机和 CUDA 工作进程需使用同一版本，才能识别 `resume` 命令。
+
 ```bash
 KOTOWARI_CHUNK=4096 KOTOWARI_FULL_SCORES=1 ./scripts/validate_gpu.sh
 refenv/bin/python -m checks.audit --slot validation/slot.json \
@@ -129,7 +131,8 @@ refenv/bin/python -m checks.audit --slot validation/slot.json \
 CHUNK=8192 DRAFT_WIDTH=8 LINK_TILE=1024 ./scripts/bench.sh validation/bench
 ```
 
-- [真实插槽](../src/slot/gpu.rs)比较冷启动与复用时的全词表、生成 ID、图像和视频替换、取消恢复及别名切换。检查 SP 回到普通版以及 SP 强度为零时，普通版的完整分数保持不变。
+- [解码续算](../src/slot/gpu.rs)测试 `slot::gpu::decode_reuse` 用逐词和 DFlash-2 两条路径跨过草稿与目标环的回绕点，再分别完全命中已提交末尾和追加后缀。对照组禁用缓存，按实际提交宽度重放已接受的输入，再运行相同后缀。逐位核对末行 logits 和每步的全词表分数，同时核对生成 ID 和验证块长度。完整冷算可能使用另一种分块，需要单独做算子归因。
+- [真实插槽](../src/slot/gpu.rs)比较冷启动与检查点复用时的全词表、生成 ID、图像和视频替换、取消恢复及别名切换。检查 SP 回到普通版以及 SP 强度为零时，普通版的完整分数保持不变。
 - [逐步对照](../src/slot/step_scores.rs)另启工作进程，读取每次真正提交给采样器的所有目标行，逐字节比较逐词和 DFlash-2，覆盖滑窗、4,096、8,192、65,536 分界以及发生拒绝的正温度请求。上述命令还要求使用 1,048,536 个输入位置做检索及 40 步续写，详细过程见[长提示对照](long-attention.md)。仅做短测时同时省略 `KOTOWARI_FULL_SCORES=1` 和 `--require-full-scores`。采集需传输大量分数，不能用来计时。
 - [性能基准](../scripts/bench.sh)需要 `nvidia-smi` 和读取内核事件的权限。先完整填入 1,048,576 个真实位置，再恢复最后一块之前的状态，重算末块前缀，独立测 1,048,448 输入加 128 输出。不得将这两段拼接成超过上下文上限的一次请求。比较 100K、1M 检索结果和多种投机宽度，核对权重校验、非有限数、GPU Xid 和内存事件。计时口径见[评估脚本](../checks/assess.py)。脚本默认要求独占，按两秒间隔检查其他 GPU 计算进程。专门测共享负载时可传 `KOTOWARI_BENCH_EXCLUSIVE=0`。
 

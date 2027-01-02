@@ -135,7 +135,7 @@ int worker() {
 #ifdef KOTOWARI_TRACE
     StateTrace state;
 #endif
-    int variant = 0, forwarded = 0;
+    int variant = 0, forwarded = 0, logit_row = -1;
     cout << (delta::patch.enabled() ? "ready delta1" : "ready") << endl;
     string cmd;
     while (cin >> cmd) {
@@ -143,6 +143,7 @@ int worker() {
         if (cmd == "begin") {
             media.clear();
             forwarded = 0;
+            logit_row = -1;
             REQ(cin >> variant >> control);
             REQ(variant >= 0 && variant <= 3);
             REQ((variant & 1) ? (isfinite(control) && control >= 0 && control <= 2) : control == 0);
@@ -152,6 +153,21 @@ int worker() {
                 REQ(cache.empty());
                 delta::select_model(variant >= 2);
             }
+        } else if (cmd == "resume") {
+            // Keep the target and draft rings in place. A new request still
+            // starts a fresh random stream and has no pending vision payload.
+            int pos, v;
+            float scale;
+            REQ(cin >> pos >> v >> scale);
+            REQ(pos > 0 && pos == forwarded && v == variant && scale == control && logit_row >= 0);
+            media.clear();
+            sampler.begin();
+            // On an exact hit, first/best/scores/save expect the prompt's
+            // last raw logits at row zero, even after partial verification.
+            if (logit_row)
+                for (auto &r : g)
+                    memcpy(r.cpu, r.cpu + logit_row * V, V * sizeof(float));
+            logit_row = 0;
         } else if (cmd == "vision") {
             int offset, h, w, packed = 0;
             REQ(cin >> offset >> h >> w);
@@ -173,6 +189,7 @@ int worker() {
             step(ids.data(), pos, t, out);
             commit_taps(pos, t);
             forwarded = pos + t;
+            logit_row = out ? out - 1 : -1;
         } else if (cmd == "save" || cmd == "restore" || cmd == "drop") {
             int pos;
             REQ(cin >> pos && pos > 0 && pos <= cap);
@@ -181,6 +198,7 @@ int worker() {
             else if (cmd == "restore") {
                 cache.at(pos).restore(variant, pos);
                 forwarded = pos;
+                logit_row = 0;
             } else
                 cache.erase(pos);
         } else if (cmd == "first") {
@@ -205,6 +223,8 @@ int worker() {
             }
             // The last sampled id is the next anchor. No rejected row enters draft KV.
             commit_taps(pos, commit);
+            forwarded = pos + commit;
+            logit_row = commit - 1;
         } else if (cmd == "best") {
             // Constrained tool headers rarely need more than a few branches.
             // Keep the complete vocabulary on this side of the pipe.
@@ -255,7 +275,7 @@ int worker() {
         } else
             REQ(false);
 #ifdef KOTOWARI_TRACE
-        if (cmd == "begin" || cmd == "restore")
+        if (cmd == "begin" || cmd == "resume" || cmd == "restore")
             state.restored = forwarded;
 #endif
         if (cmd != "first" && cmd != "next")

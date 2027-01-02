@@ -19,5 +19,6 @@ run_case() {
     grep -q '"passed":true' "validation/$2.json"
 }
 run_case slot::gpu::acceptance slot
+run_case slot::gpu::decode_reuse decode_reuse
 run_case slot::step_scores::committed step_scores
 echo 'GPU worker, aliases, prefix, cancellation and sampling checks passed.'

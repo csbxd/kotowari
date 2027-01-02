@@ -97,7 +97,7 @@ impl Plan {
             .ends
             .iter()
             .copied()
-            .filter(|&at| at > cached || old.contains(&at))
+            .filter(|&at| at > cached || old.contains(&at) || Some(&at) == self.ends.last())
             .collect();
         if available.len() <= MAX_CHECKPOINTS {
             return available;
@@ -160,7 +160,12 @@ impl ImageKey {
 
 // Keep expanded token IDs and digests only. Never retain media in the slot.
 struct Prefix {
+    // The plan ends at the prompt. Any IDs beyond it are exactly the
+    // additional inputs committed to both live GPU histories.
     ids: Vec<u32>,
+    // Never advertise a mixed decode/prefill checkpoint as a cold tile
+    // on a later history edit. Exact retries may restore the whole prompt.
+    cold_until: usize,
     images: Vec<ImageKey>,
     // Transformers makes independent tower calls for stills and videos.
     // Count all patches of the respective modality, even on a cache hit.
@@ -226,6 +231,7 @@ impl Prefix {
         let plan = Plan::new(&ids, &images, chat, chunk);
         Ok((
             Self {
+                cold_until: ids.len(),
                 ids,
                 images: keys,
                 packed,
@@ -235,6 +241,14 @@ impl Prefix {
             },
             images,
         ))
+    }
+
+    fn prompt_len(&self) -> usize {
+        *self.plan.ends.last().unwrap()
+    }
+
+    fn has_decode(&self) -> bool {
+        self.ids.len() > self.prompt_len()
     }
 
     fn shared(&self, other: &Self) -> usize {
@@ -268,8 +282,20 @@ impl Prefix {
             .zip(&other.ids)
             .position(|(a, b)| a != b)
             .unwrap_or(n);
-        // Equal endpoints alone do not imply equal reductions. Every tile
-        // leading to this boundary must have had exactly the same shape.
+        // Only the complete committed end is resident. A partial match
+        // cannot roll back the draft ring, even by a few tokens.
+        if other.has_decode() && common == other.ids.len() {
+            return common;
+        }
+        let shared = self.common_tiles(other, common);
+        if shared == self.ids.len() && shared == other.prompt_len() {
+            shared
+        } else {
+            shared.min(other.cold_until)
+        }
+    }
+
+    fn common_tiles(&self, other: &Self, common: usize) -> usize {
         self.plan
             .ends
             .iter()
@@ -433,7 +459,12 @@ impl Worker {
         self.rpc(cmd, data, &mut [], empty).await
     }
 
-    async fn begin(&mut self, variant: (u8, f32), params: &Value) -> Result<usize> {
+    async fn begin(
+        &mut self,
+        variant: (u8, f32),
+        params: &Value,
+        resume: Option<usize>,
+    ) -> Result<usize> {
         let number = |name: &str, default| params[name].as_f64().unwrap_or(default);
         let seed = params["seed"]
             .as_u64()
@@ -441,8 +472,9 @@ impl Worker {
             .unwrap_or_else(rand::random);
         let k = params["n_probs"].as_u64().unwrap_or(0) as usize;
         ensure!(k <= 20, "invalid logprob count");
+        let start = resume.map_or_else(|| "begin".to_owned(), |pos| format!("resume {pos}"));
         let cmd = format!(
-            "begin {} {} {} {} {} {} {} {} {seed} {k}",
+            "{start} {} {} {} {} {} {} {} {} {seed} {k}",
             variant.0,
             variant.1,
             number("temperature", 1.),
@@ -532,10 +564,13 @@ impl Worker {
 
     async fn self_test(&mut self, scale: f32, width: usize) -> Result<()> {
         let params = json!({"temperature":0, "top_p":1, "top_k":0, "seed":393});
-        self.begin((1, scale), &params).await?;
+        self.begin((1, scale), &params, None).await?;
         self.forward(0, &[200000; 128], true).await?;
         let first = self.sample(None, 128, 1, 0).await?[0].id;
-        self.sample(Some(first), 128, width, 0).await?;
+        let block = self.sample(Some(first), 128, width, 0).await?;
+        // Fail at startup if the binary predates the live-resume RPC.
+        self.begin((1, scale), &params, Some(128 + block.len()))
+            .await?;
 
         let mut ids = [200092; 110];
         ids[0] = 200080;
@@ -543,7 +578,7 @@ impl Worker {
         let patches = vec![0; 12 * 36 * PATCH_BYTES];
         let mut previous = None;
         for _ in 0..2 {
-            self.begin((0, 0.), &params).await?;
+            self.begin((0, 0.), &params, None).await?;
             self.ack("vision 1 12 36", &patches).await?;
             self.forward(0, &ids, true).await?;
             let mut scores = vec![0; VOCAB * 4];
@@ -571,7 +606,7 @@ impl Worker {
             })
             .await?;
         }
-        self.begin((0, 0.), &params).await?;
+        self.begin((0, 0.), &params, None).await?;
         Ok(())
     }
 }
@@ -685,17 +720,29 @@ impl Slot {
         } else {
             0
         };
-        let cached = self
-            .checkpoints
-            .iter()
-            .copied()
-            .rfind(|&x| x <= shared)
-            .unwrap_or(0);
-        let saves = if cache {
+        let resume = self
+            .prefix
+            .as_ref()
+            .is_some_and(|old| old.has_decode() && shared == old.ids.len());
+        let cached = if resume {
+            shared
+        } else {
+            self.checkpoints
+                .iter()
+                .copied()
+                .rfind(|&x| x <= shared)
+                .unwrap_or(0)
+        };
+        if let Some(old) = self.prefix.as_ref().filter(|old| cached > old.cold_until) {
+            prefix.cold_until = prefix.common_tiles(old, old.cold_until);
+        }
+        let mut saves = if cache {
             prefix.plan.saves(&self.checkpoints, cached, shared)
         } else {
             Vec::new()
         };
+        // A mixed path only publishes its last prompt row for retries.
+        saves.retain(|&at| at <= prefix.cold_until || at == n);
 
         // Only a single global KV prefix exists. Drop every incompatible
         // descendant *before* writing a new branch, even on cancellation.
@@ -715,8 +762,16 @@ impl Slot {
         };
         check(cancelled)?;
         // A full hit must still clear media and reset the RNG and penalties.
-        let k = self.worker.begin(prefix.variant, params).await?;
-        if cached > 0 {
+        let k = self
+            .worker
+            .begin(prefix.variant, params, resume.then_some(cached))
+            .await?;
+        if resume && cached == n {
+            // There is no suffix forward to materialize the new prompt end.
+            check(cancelled)?;
+            self.worker.ack(&format!("save {n}"), &[]).await?;
+            self.checkpoints.push(n);
+        } else if !resume && cached > 0 {
             check(cancelled)?;
             self.worker.ack(&format!("restore {cached}"), &[]).await?;
         }
@@ -786,6 +841,9 @@ impl Slot {
             self.width
         };
         let mut emitted = 0;
+        // Publish once, only after consuming complete acknowledged blocks.
+        // Until then the previous prompt checkpoints remain the sole fallback.
+        let mut committed = Vec::new();
 
         // Forced header tokens consume budget and enter both KV histories,
         // but never consume sampling draws. Only branch points need logits.
@@ -819,13 +877,14 @@ impl Slot {
             let logits = last || choices.iter().any(|s| s[0] != choices[0][0]);
             check(cancelled)?;
             self.worker.forward(n + emitted - 1, &[id], logits).await?;
+            committed.push(id);
             if last {
                 break;
             }
         }
 
         let mut anchor = None;
-        while emitted < count {
+        'decode: while emitted < count {
             check(cancelled)?;
             // The last sample is the uncommitted anchor of the next block.
             let pos = n + emitted - usize::from(anchor.is_some());
@@ -833,15 +892,28 @@ impl Slot {
                 .worker
                 .sample(anchor, pos, width.min(count - emitted), k)
                 .await?;
-            for token in block {
+            let rows = block.len();
+            for (i, token) in block.into_iter().enumerate() {
                 check(cancelled)?;
                 let id = token.id;
-                anchor = Some(id);
+                if let Some(input) = anchor.replace(id) {
+                    committed.push(input);
+                }
                 emitted += 1;
                 if !emit(token)? || EOS.contains(&id) {
-                    return Ok(());
+                    if i + 1 != rows {
+                        // More inputs have already entered the draft ring.
+                        return Ok(());
+                    }
+                    break 'decode;
                 }
             }
+        }
+        if let Some(prefix) = &mut self.prefix {
+            check(cancelled)?;
+            debug_assert_eq!(prefix.ids.len(), n);
+            debug_assert_eq!(committed.len() + 1, emitted);
+            prefix.ids.extend(committed);
         }
         Ok(())
     }
@@ -914,6 +986,13 @@ mod tests {
                     variant = args[1..=2].join(" ");
                     (pos, count, k) = (0, 0, arg(10));
                     (state, logits) = (0, false);
+                }
+                "resume" => {
+                    assert_eq!(args.len(), 12);
+                    assert_eq!(pos, arg(1));
+                    assert_eq!(variant, args[2..=3].join(" "));
+                    assert!(logits);
+                    (count, k) = (0, arg(11));
                 }
                 "vision" => input.read_exact(&mut vec![0; arg(2) * arg(3) * PATCH_BYTES])?,
                 "forward" => {
@@ -1021,6 +1100,149 @@ mod tests {
         assert!(slot.worker.ack("bad", &[]).await.is_err());
         assert!(!slot.is_alive());
         slot.close().await
+    }
+
+    #[tokio::test]
+    async fn live_decode_matches_only_the_complete_committed_tail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = mock_worker(dir.path(), &[17, 18, 19, 200008])?;
+        let mut slot = Slot::start(&exe, 4096, 8, 1.).await?;
+        let params = json!({"max_tokens": 10, "seed": 37});
+        let trace = || fs::read_to_string(dir.path().join("commands")).unwrap();
+        let mut p = prompt(61);
+        for turn in 0..3 {
+            let n = p.ids.len();
+            let timing = slot.prefill(p.clone(), &params, &|| false).await?;
+            if turn > 0 {
+                assert_eq!((timing.cache_n, timing.prompt_n), (n - 2, 2));
+                assert!(trace().ends_with(&format!("forward {} 2 1\nsave {n}\n", n - 2)));
+            }
+            let mut ids = vec![];
+            slot.generate(
+                n,
+                &params,
+                &[vec![1, 3, 4]],
+                &mut |t| {
+                    ids.push(t.id);
+                    // HTTP ends the stream on EOT, including the end of a verified block.
+                    Ok(!EOS.contains(&t.id))
+                },
+                &|| false,
+            )
+            .await?;
+            assert_eq!(ids, [1, 3, 4, 17, 18, 19, 200008]);
+            p.ids.extend(ids);
+            p.ids.push(27);
+        }
+        assert_eq!(trace().matches("resume ").count(), 3); // includes startup
+        p.ids.truncate(p.ids.len() - 2);
+        let end = p.ids.len();
+        let retry = json!({"spec":"off","seed":123,"n_probs":1});
+        let exact = slot.prefill(p.clone(), &retry, &|| false).await?;
+        assert_eq!((exact.cache_n, exact.prompt_n), (end, 0));
+        assert!(trace().ends_with(&format!(
+            "resume {end} 0 0 1 0.95 20 0 0 0 123 1\nsave {end}\n"
+        )));
+        assert_eq!(
+            slot.prefill(p.clone(), &params, &|| false).await?.cache_n,
+            end
+        );
+        assert!(trace().ends_with(&format!("restore {end}\n")));
+        // An edit inside a mixed prefix must not reinterpret it as a cold tile.
+        p.ids[end - 1] += 1;
+        assert_eq!(slot.prefill(p, &params, &|| false).await?.cache_n, 0);
+        slot.close().await
+    }
+
+    #[tokio::test]
+    async fn decode_fallback_covers_interruption_disable_and_changed_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = mock_worker(dir.path(), &[17, 18, 19, 20, 21, 22])?;
+        let mut slot = Slot::start(&exe, 4096, 8, 1.).await?;
+        let initial = prompt(256);
+        let params = json!({"max_tokens": 5});
+        for case in [
+            "partial", "cancel", "token", "key", "variant", "disabled", "append",
+        ] {
+            let mut p = initial.clone();
+            slot.prefill(p.clone(), &params, &|| false).await?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let result = slot
+                .generate(
+                    256,
+                    &params,
+                    &[],
+                    &mut |t| {
+                        if case == "cancel" && t.id == 18 {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok(case != "partial" || t.id != 18)
+                    },
+                    &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .await;
+            assert_eq!(result.is_err(), case == "cancel");
+            p.ids.extend([17, 18, 19, 20, 21, 22]);
+            let mut opts = params.clone();
+            let expected = match case {
+                "token" => {
+                    p.ids[259] += 1;
+                    256
+                }
+                "key" => {
+                    p.cache_key = "other".into();
+                    0
+                }
+                "variant" => {
+                    p.variant = (1, 0.);
+                    0
+                }
+                "disabled" => {
+                    opts["cache_prompt"] = false.into();
+                    0
+                }
+                "append" => 260,
+                _ => 256,
+            };
+            let timing = slot.prefill(p, &opts, &|| false).await?;
+            assert_eq!(timing.cache_n, expected, "{case}");
+            if case == "disabled" {
+                assert!(slot.prefix.is_none() && slot.checkpoints.is_empty());
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("commands"))?
+                .matches("resume 260 ")
+                .count(),
+            1
+        );
+        slot.close().await
+    }
+
+    #[test]
+    fn live_tail_respects_media_identity_and_sp_bits() {
+        let mut p = prompt(512);
+        p.variant = (1, 1.);
+        p.images.push(ImageInput {
+            start: 490,
+            h: 4,
+            w: 8,
+            digest: [1; 32],
+            data: Default::default(),
+            video: None,
+        });
+        let mut old = prefix(p.clone());
+        old.ids.extend([21, 22, 23]);
+        p.ids.extend([21, 22, 23, 24]);
+        assert_eq!(prefix(p.clone()).shared(&old), 515);
+        p.variant.1 = f32::from_bits(1.0f32.to_bits() + 1);
+        assert_eq!(prefix(p.clone()).shared(&old), 0);
+        p.variant.1 = 1.;
+        p.images[0].digest[0] += 1;
+        assert!(prefix(p.clone()).shared(&old) <= 490);
+        p.images[0].digest[0] -= 1;
+        p.images[0].start = 491;
+        assert!(prefix(p).shared(&old) <= 490);
     }
 
     #[tokio::test]

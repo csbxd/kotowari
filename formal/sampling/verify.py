@@ -50,6 +50,7 @@ def begin_guard():
         if (cmd == "begin") {
             media.clear();
             forwarded = 0;
+            logit_row = -1;
             REQ(cin >> variant >> control);
             REQ(variant >= 0 && variant <= 3);
             REQ((variant & 1) ? (isfinite(control) && control >= 0 && control <= 2) : control == 0);
@@ -117,7 +118,11 @@ def worker_guard(j, limit, token, proposal):
                 int id = sampler.sample(j, reply);
                 commit++;
                 if ("""
-    tail = """) break; } commit_taps(pos, commit); }"""
+    tail = """) break; }
+        commit_taps(pos, commit);
+        forwarded = pos + commit;
+        logit_row = commit - 1;
+    }"""
     src = re.sub(r"\s+", "", re.sub(r"//.*", "", src))
     _, before, rest = src.partition("".join(head.split()))
     guard, after, _ = rest.partition("".join(tail.split()))

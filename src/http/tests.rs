@@ -690,3 +690,28 @@ async fn worker_streaming_usage_and_recovery() -> Result<()> {
     run.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn completions_report_live_decode_tokens_and_uncached_suffix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (auth, api, stop, run) = mock_server(dir.path(), "x", &[1, 0, 1, 200008]).await?;
+    let path = "/v1/completions";
+    for (ids, hit) in [(vec![0, 0], 0), (vec![0, 0, 1, 0, 1, 0], 5)] {
+        let (status, body) = post_body(
+            &api,
+            &auth,
+            path,
+            json!({"prompt":ids,"max_tokens":6,"spec":"dflash"}),
+        )
+        .await?;
+        assert_eq!(status, 200);
+        let response: Value = serde_json::from_str(&body)?;
+        let details = &response["usage"]["prompt_tokens_details"];
+        assert_eq!(details["cached_tokens"], hit);
+        assert_eq!(details["cache_write_tokens"], ids.len() - hit);
+        assert_eq!(response["timings"]["cache_n"], hit);
+        assert_eq!(response["timings"]["prompt_n"], ids.len() - hit);
+    }
+    stop.send(true)?;
+    run.await?
+}

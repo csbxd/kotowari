@@ -5,9 +5,9 @@
 - 默认提供 `muse-glimmer-1.5-coder393` 和 `muse-glimmer-1.5-coder393-sp`。启用[主存差分](docs/weight-delta.md)后增加 `muse-glimmer-1.5` 和 `muse-glimmer-1.5-sp`。四个别名共用一套 GPU 权重空间、视觉塔、DFlash-2 和 KV 池。切换权重时清空不兼容的前缀。
 - 总预算 **1,048,576 tokens**，含图像、提示和生成。39 层使用 2,048 滑窗，13 层全局注意力覆盖整个提示。
 - 50 层 BF16 视觉塔按层从锁页主存传入已有工作区。支持 PNG、JPEG、WebP 内联截图、多图消息和按帧输入的视频。
-- 兼容 OpenAI Chat Completions、Completions 和无状态 Responses 的常用请求。支持工具调用、流式输出、推理通道、DFlash-2 和多轮前缀复用。
+- 兼容 OpenAI Chat Completions、Completions 和无状态 Responses 的常用请求。支持工具调用、流式输出、推理通道和 DFlash-2。HTTP 服务默认[复用多轮前缀](docs/service.md#客户端兼容与缓存)，连续追加时可直接沿用上一轮解码已提交的 KV。
 
-**数值约束优先。** 主干保持原生 BF16 残差和舍入边界，SP 只在投影内部使用 FP32。两版转换必须逐 bit 还原目标发布版的完整 BF16 权重。推理验收以各自发布的 BF16 权重运行 Transformers 5.19.0 为参考。浮点规约顺序仍可能改变 logits 和生成结果。已有验证不构成对任意输入及 GPU 指令的逐位等价保证。见[验证方法与边界](docs/validation.md)。
+**数值约束优先。** 主干保持原生 BF16 残差和舍入边界，SP 只在投影内部使用 FP32。两版转换必须逐 bit 还原目标发布版的完整 BF16 权重。推理验收以各自发布的 BF16 权重运行 Transformers 5.19.0 为参考。浮点规约顺序和硬件原生算术指令的内部舍入仍可能改变 logits 和生成结果。已有验证不构成对任意输入及 GPU 指令的逐位等价保证。见[验证方法与边界](docs/validation.md)。
 
 ## 准备与构建
 

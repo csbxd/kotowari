@@ -437,6 +437,131 @@ impl Suite {
         self.vision(renderer).await?;
         self.packed_vision(renderer).await
     }
+
+    // Hold the actual block shapes fixed. A cold wide prefill would run a
+    // different reduction for tokens that were originally decoded.
+    async fn decode_turns(&mut self, renderer: &Renderer) -> Result<()> {
+        const BYTES: usize = VOCAB * 4;
+        let text: String = (0..640).map(|i| format!("values[{i}] = {i}\n")).collect();
+        let ids = renderer
+            .prepare(json!({"prompt":text}), false, 1., "off")?
+            .prompt
+            .ids;
+        ensure!(ids.len() >= 2400, "unexpected tokenizer");
+        for spec in ["off", "dflash"] {
+            for exact in [false, true] {
+                let case = format!("{spec}_{}", if exact { "exact" } else { "append" });
+                let initial = renderer.prepare(
+                    json!({"prompt": &ids[..2045], "max_tokens":40, "temperature":0, "seed":42}),
+                    false,
+                    1.,
+                    spec,
+                )?;
+                self.slot.worker.score_blocks = Some(Vec::new());
+                let seed = self
+                    .measure(&format!("{case}_seed"), &initial, true, true)
+                    .await?;
+                let blocks = self
+                    .slot
+                    .worker
+                    .score_blocks
+                    .take()
+                    .context("missing blocks")?;
+                let mut prompt = initial.prompt.ids.clone();
+                ensure!(seed.cached == 0 && seed.ids.len() == 40, "invalid seed");
+                // The last sampled ID is the uncommitted anchor. The preceding
+                // 39 inputs cross both the draft and target ring boundaries.
+                prompt.extend_from_slice(&seed.ids[..seed.ids.len() - 1]);
+                let committed = prompt.len();
+                if !exact {
+                    prompt.push(*seed.ids.last().unwrap());
+                    prompt.extend_from_slice(&ids[2085..2400]);
+                }
+                let next = renderer.prepare(
+                    json!({"prompt":prompt, "max_tokens":16, "temperature":0.8,
+                           "seed":393, "frequency_penalty":0.1}),
+                    false,
+                    1.,
+                    "dflash",
+                )?;
+                self.slot.worker.score_blocks = Some(Vec::new());
+                let live = self.measure(&case, &next, true, true).await?;
+                let continuation = self.slot.worker.score_blocks.take();
+                ensure!(live.cached == committed, "{case}: wrong live prefix");
+                if exact {
+                    let last = &blocks.last().context("missing final block")?.1;
+                    ensure!(
+                        (spec == "off" || last.len() > BYTES) && last.ends_with(&live.scores),
+                        "{case}: did not retain the last committed score row"
+                    );
+                }
+
+                // Disable publication before driving the worker directly.
+                // Begin with the next turn's sampler, replay the seed prefill,
+                // then force only verified inputs, excluding rejected drafts.
+                let mut params = next.body.clone();
+                params["cache_prompt"] = false.into();
+                let mut pos = initial.prompt.ids.len();
+                self.slot
+                    .prefill(initial.prompt, &params, &|| false)
+                    .await?;
+                let (_, k) = self.slot.pending.take().context("no replay prompt")?;
+                let tokens = &next.prompt.ids;
+                for (_, rows) in blocks.iter().skip(1) {
+                    let end = pos + rows.len() / BYTES;
+                    self.slot
+                        .worker
+                        .forward(pos, &tokens[pos..end], end == tokens.len())
+                        .await?;
+                    pos = end;
+                }
+                ensure!(pos == committed, "{case}: incorrect replay length");
+                let plan = super::Plan::new(tokens, &[], false, self.slot.chunk);
+                for end in plan.ends.into_iter().filter(|&end| end > committed) {
+                    self.slot
+                        .worker
+                        .forward(pos, &tokens[pos..end], end == tokens.len())
+                        .await?;
+                    pos = end;
+                }
+                let mut scores = vec![0; BYTES];
+                self.slot
+                    .worker
+                    .rpc("scores", &[], &mut scores, empty)
+                    .await?;
+                let mut ids = Vec::new();
+                self.slot.pending = Some((pos, k));
+                self.slot.worker.score_blocks = Some(Vec::new());
+                self.slot
+                    .generate(
+                        pos,
+                        &params,
+                        &[],
+                        &mut |token| {
+                            ids.push(token.id);
+                            Ok(true)
+                        },
+                        &|| false,
+                    )
+                    .await?;
+                // Identical target IDs alone would not detect a changed draft
+                // acceptance pattern. Compare all block lengths and score rows.
+                ensure!(
+                    continuation == self.slot.worker.score_blocks.take(),
+                    "{case}: DFlash commits or sampled scores changed"
+                );
+                live.matches(
+                    &Trial {
+                        cached: 0,
+                        scores,
+                        ids,
+                    },
+                    &case,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn encode(img: RgbImage, format: ImageFormat) -> Result<Vec<u8>> {
@@ -511,4 +636,26 @@ async fn acceptance() -> Result<()> {
         "elapsed_ms":start.elapsed().as_secs_f64()*1000., "cases":suite.report})
     );
     result.and(close)
+}
+
+#[tokio::test]
+#[ignore = "requires exclusive GPUs, prepared indexes and KOTOWARI_RUN_GPU_TESTS=1"]
+async fn decode_reuse() -> Result<()> {
+    ensure!(
+        env::var("KOTOWARI_RUN_GPU_TESTS").as_deref() == Ok("1"),
+        "missing GPU test opt-in"
+    );
+    let (renderer, binary, chunk) = settings()?;
+    let mut suite = Suite {
+        slot: Slot::start(&binary, chunk, 8, 1.).await?,
+        report: Vec::new(),
+    };
+    let result = suite.decode_turns(&renderer).await;
+    suite.slot.close().await?;
+    result?;
+    println!(
+        "\n{}",
+        json!({"test":"decode_reuse","passed":true,"cases":suite.report})
+    );
+    Ok(())
 }
